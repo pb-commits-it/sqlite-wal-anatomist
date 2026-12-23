@@ -116,7 +116,7 @@ try {
   await evalJson(`new Promise((resolve, reject) => {
     const end = Date.now() + 10000;
     const poll = () => {
-      if (document.body.dataset.wasmReady === "1") return resolve(true);
+      if (document.body?.dataset?.wasmReady === "1") return resolve(true);
       if (Date.now() > end) return reject(new Error("WASM timeout"));
       setTimeout(poll, 30);
     };

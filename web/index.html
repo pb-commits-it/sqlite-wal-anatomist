@@ -6,6 +6,7 @@
   <meta name="description" content="Real SQLite 3.49.2 compiled to WebAssembly over an instrumented sqlite3_vfs for frame-by-frame WAL checksum, SHM aReadMark, and B-tree recovery inspection.">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; font-src 'self'; img-src 'self' data:;">
   <title>sqlite-wal-anatomist · Live SQLite WAL &amp; Recovery Inspector</title>
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg">
   <link rel="preload" href="./fonts/instrument-serif-latin-400-normal.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="./fonts/ibm-plex-mono-latin-400-normal.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="./styles.css">
@@ -51,7 +52,7 @@
             <span id="recovery-pill" class="status-pill ok" role="status" aria-live="polite">Initializing…</span>
           </div>
           <div class="strip-scroll-hint mono" aria-hidden="true">Scroll frames horizontally &rarr;</div>
-          <div class="wal-strip-scroll" tabindex="0" aria-label="WAL header and frames">
+          <div class="wal-strip-scroll" role="region" tabindex="0" aria-label="WAL header and frames">
             <div id="wal-strip" class="wal-strip">
               <div class="wal-cell hdr"><div class="cell-top"><span>WAL HDR</span><span>0..32</span></div><div class="cell-kv">Initializing real SQLite WASM…</div></div>
             </div>
@@ -61,7 +62,7 @@
               <span class="pin-label-main">SHM aReadMark[0..4]</span>
               <span class="pin-label-sub">waiting for snapshot…</span>
             </div>
-            <div class="pin-track-scroll">
+            <div class="pin-track-scroll" role="region" tabindex="0" aria-label="SHM aReadMark reader-pin track">
               <div id="pin-track" class="pin-track"></div>
             </div>
           </div>
@@ -97,14 +98,14 @@
             <span id="hex-window-label" class="mono small-muted">0x0000..0x0080</span>
             <button id="btn-hex-next" class="btn btn-sm" type="button">+128 B &rarr;</button>
           </div>
-          <div id="hex-hover-readout" class="step-detail mono" aria-live="polite"></div>
+          <div id="hex-hover-readout" class="step-detail mono" aria-live="polite">Click any byte to XOR bit 0 immediately (live checksum recompute). Hover to inspect its decoded field.</div>
           <div class="drawer-grid">
-            <div class="panel-card hex-scroll" aria-label="Interactive hex dump">
+            <div class="panel-card hex-scroll" role="region" tabindex="0" aria-label="Interactive hex dump">
               <div id="hex-grid" class="hex-grid"></div>
             </div>
             <div class="panel-card">
               <div class="panel-head"><h2>Decoded Struct Fields</h2><span class="mono small-muted">Click to focus bytes</span></div>
-              <div id="hex-span-list" class="span-list"></div>
+              <div id="hex-span-list" class="span-list" role="region" tabindex="0" aria-label="Decoded struct byte spans"></div>
             </div>
           </div>
         </div>
@@ -118,7 +119,7 @@
             <p id="btree-page-meta" class="mono small-muted"></p>
             <div id="btree-byte-bar" class="btree-bar" role="img" aria-label="Proportional 4 KB B-tree page byte map"></div>
             <div id="btree-bar-legend" class="btree-legend"></div>
-            <div class="table-scroll">
+            <div class="table-scroll" role="region" tabindex="0" aria-label="Decoded B-tree cells table">
               <table class="data-table">
                 <thead><tr><th>Cell</th><th>Offset (Len)</th><th>RowID / Child</th><th>Payload</th><th>Record Preview</th><th>Hex</th></tr></thead>
                 <tbody id="btree-cells-body"></tbody>
@@ -143,7 +144,7 @@
             </div>
             <div class="panel-card">
               <div class="panel-head"><h2>SQLITE_SHM_NLOCK Table (8 Slots)</h2><span class="mono small-muted">Per-handle xShmLock state</span></div>
-              <div class="table-scroll">
+              <div class="table-scroll" role="region" tabindex="0" aria-label="SHM lock slots table">
                 <table class="data-table">
                   <thead><tr><th>Slot</th><th>Lock Holder</th><th>aReadMark</th></tr></thead>
                   <tbody id="shm-locks-body"></tbody>
@@ -180,7 +181,7 @@
             <label class="scrubber-label mono" for="vfs-scrubber">Scrub recorded VFS calls</label>
             <input id="vfs-scrubber" class="scrubber" type="range" min="0" max="0" value="0">
             <div id="vfs-step-detail" class="step-detail mono"></div>
-            <ol id="vfs-event-list" class="vfs-list"></ol>
+            <ol id="vfs-event-list" class="vfs-list" tabindex="0" aria-label="Recorded VFS syscalls"></ol>
           </div>
         </div>
       </section>

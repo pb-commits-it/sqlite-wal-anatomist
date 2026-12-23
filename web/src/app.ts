@@ -83,10 +83,12 @@ async function boot(): Promise<void> {
   let scrubIndex = Math.max(0, state.snapshot.vfs_events.length - 1);
   let lastDiff: CheckpointDiffEntry | null = null;
 
+  const initF4Off = state.snapshot.wal?.frames[3]?.file_offset ?? 0;
   const hex: HexLoupeState = {
     arena: ArenaFile.Wal,
-    windowStart: state.stagedFlipOffset ? Math.floor(state.stagedFlipOffset / 128) * 128 : 0,
-    activeSpanField: state.stagedFlipOffset ? "f4.payload" : "wal.magic",
+    windowStart: state.stagedFlipOffset !== null ? initF4Off : 0,
+    activeSpanField: state.stagedFlipOffset !== null ? "f4.cksum" : "wal.magic",
+    stagedWalOffset: state.stagedFlipOffset,
     dbWriteUnlocked: false,
     undoStack: [],
     note: "",
@@ -155,8 +157,10 @@ async function boot(): Promise<void> {
     selectedFrame = state.snapshot.wal?.first_invalid_frame ?? 1;
     scrubIndex = Math.max(0, state.snapshot.vfs_events.length - 1);
     hex.arena = ArenaFile.Wal;
-    hex.windowStart = state.stagedFlipOffset ? Math.floor(state.stagedFlipOffset / 128) * 128 : 0;
-    hex.activeSpanField = state.stagedFlipOffset ? "f4.payload" : "wal.magic";
+    const f4Off = state.snapshot.wal?.frames[3]?.file_offset ?? 0;
+    hex.windowStart = state.stagedFlipOffset !== null ? f4Off : 0;
+    hex.activeSpanField = state.stagedFlipOffset !== null ? "f4.cksum" : "wal.magic";
+    hex.stagedWalOffset = state.stagedFlipOffset;
     hex.undoStack = [];
     hex.note = "";
     lastDiff = null;

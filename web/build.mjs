@@ -22,6 +22,7 @@ await esbuild.build({
   outfile: path.join(DIST_DIR, "app.js"),
   bundle: true,
   minify: true,
+  sourcemap: true,
   format: "iife",
   target: ["es2022"],
   legalComments: "none",
@@ -56,9 +57,10 @@ const exactMeta = {
 const finalWasmJs = `window.__WAL_WASM_META__=${JSON.stringify(exactMeta)};window.__WAL_WASM_B64__="${wasmB64}";\n`;
 fs.writeFileSync(wasmJsPath, finalWasmJs, "utf8");
 
-// 3. Copy static HTML, CSS, and local WOFF2 fonts
+// 3. Copy static HTML, CSS, favicon, and local WOFF2 fonts
 fs.copyFileSync(path.join(WEB_DIR, "index.html"), path.join(DIST_DIR, "index.html"));
 fs.copyFileSync(path.join(WEB_DIR, "styles.css"), path.join(DIST_DIR, "styles.css"));
+fs.copyFileSync(path.join(WEB_DIR, "favicon.svg"), path.join(DIST_DIR, "favicon.svg"));
 for (const f of fs.readdirSync(path.join(WEB_DIR, "fonts"))) {
   if (f.endsWith(".woff2")) {
     fs.copyFileSync(path.join(WEB_DIR, "fonts", f), path.join(DIST_DIR, "fonts", f));

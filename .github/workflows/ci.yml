@@ -37,12 +37,13 @@ jobs:
         run: |
           ./scripts/build_wasm.sh
           node tools/test_wasm_headless.mjs dist/wal_anatomist.wasm
-      - name: Build offline web bundle and run Chrome DOM & inspector tests
+      - name: Build offline web bundle and run Chrome DOM, inspector, and 12-state CDP/axe tests
         run: |
           npm ci --include=dev --prefix web
           npm run build --prefix web
           flock /tmp/field-ui-chrome.lock node tools/test_wasm_dom.mjs web/dist
           flock /tmp/field-ui-chrome.lock node tools/test_inspector_scenarios.mjs web/dist
+          flock /tmp/field-ui-chrome.lock node tools/verify_ui_cdp.mjs web/dist
 
   security:
     runs-on: ubuntu-24.04

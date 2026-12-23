@@ -7,6 +7,7 @@ export interface HexLoupeState {
   arena: ArenaFile;
   windowStart: number;
   activeSpanField: string | null;
+  stagedWalOffset: number | null;
   dbWriteUnlocked: boolean;
   undoStack: ByteEditRecord[];
   note: string;
@@ -115,6 +116,9 @@ export function renderHexLoupe(
       : "Click any byte to XOR bit 0 immediately (live checksum recompute). Hover to inspect its decoded field.");
 
   const mutatedSet = new Set(hex.undoStack.filter((u) => u.file === hex.arena).map((u) => u.offset));
+  if (hex.arena === ArenaFile.Wal && hex.stagedWalOffset !== null) {
+    mutatedSet.add(hex.stagedWalOffset);
+  }
   grid.replaceChildren();
   if (bytes.length === 0) {
     const empty = document.createElement("div");
