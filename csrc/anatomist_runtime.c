@@ -69,6 +69,8 @@ static void close_all_conns(void) {
   }
 }
 
+static int g_sqlite_configured = 0;
+
 int anatomist_c_init(uint32_t page_size) {
   if (page_size < 512u || page_size > 65536u || (page_size & (page_size - 1u)) != 0u) {
     anatomist_set_error("invalid page size");
@@ -82,6 +84,14 @@ int anatomist_c_init(uint32_t page_size) {
   anatomist_query_reset();
   anatomist_set_error(NULL);
 
+  if (!g_sqlite_configured) {
+    int cfg_rc = sqlite3_config(SQLITE_CONFIG_MEMSTATUS, 1);
+    if (cfg_rc != SQLITE_OK && cfg_rc != SQLITE_MISUSE) {
+      anatomist_set_error("sqlite3_config(MEMSTATUS) failed");
+      return cfg_rc;
+    }
+    g_sqlite_configured = 1;
+  }
   int rc = sqlite3_initialize();
   if (rc != SQLITE_OK) { anatomist_set_error("sqlite3_initialize failed"); return rc; }
   sqlite3_soft_heap_limit64(16LL * 1024LL * 1024LL);
@@ -281,4 +291,8 @@ const char *anatomist_c_last_error(size_t *out_len) {
 int anatomist_c_conn_in_tx(uint8_t conn_slot) {
   if (conn_slot >= ANATOMIST_MAX_CONNS || !g_conns[conn_slot]) return 0;
   return sqlite3_get_autocommit(g_conns[conn_slot]) == 0 ? 1 : 0;
+}
+
+int64_t anatomist_c_memory_used(void) {
+  return (int64_t)sqlite3_memory_used();
 }

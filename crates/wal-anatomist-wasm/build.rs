@@ -17,7 +17,7 @@ const SQLITE_DEFINES: &[&str] = &[
     "-DSQLITE_OMIT_TCL_VARIABLE=1",
     "-DSQLITE_OMIT_TRACE=1",
     "-DSQLITE_DEFAULT_WAL_SYNCHRONOUS=2",
-    "-DSQLITE_DEFAULT_MEMSTATUS=0",
+    "-DSQLITE_DEFAULT_MEMSTATUS=1",
 ];
 
 fn run_cmd(cmd: &mut Command, label: &str) {
@@ -66,12 +66,27 @@ fn main() {
     println!("cargo:rerun-if-env-changed=ANATOMIST_WASI_SDK");
     println!("cargo:rerun-if-env-changed=ANATOMIST_SQLITE_DIR");
 
+    let manifest = csrc.join("SQLITE_SHA256.txt");
     let mut sha_cmd = Command::new("sha256sum");
     sha_cmd
         .current_dir(&sqlite_dir)
         .args(["--strict", "-c"])
-        .arg(csrc.join("SQLITE_SHA256.txt"));
-    run_cmd(&mut sha_cmd, "verify SQLite SHA-256 manifest");
+        .arg(&manifest);
+    match sha_cmd.status() {
+        Ok(status) => assert!(
+            status.success(),
+            "verify SQLite SHA-256 manifest failed with status {status}"
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let mut shasum_cmd = Command::new("shasum");
+            shasum_cmd
+                .current_dir(&sqlite_dir)
+                .args(["-a", "256", "-c"])
+                .arg(&manifest);
+            run_cmd(&mut shasum_cmd, "verify SQLite SHA-256 manifest (shasum)");
+        }
+        Err(e) => panic!("failed to spawn sha256sum: {e}"),
+    }
 
     let (cc, ar, extra_flags): (PathBuf, PathBuf, Vec<String>) = if target_arch == "wasm32" {
         let sdk = env::var("ANATOMIST_WASI_SDK")

@@ -41,6 +41,7 @@ extern "C" {
     fn anatomist_c_last_query_json(out_len: *mut usize) -> *const u8;
     fn anatomist_c_last_error(out_len: *mut usize) -> *const u8;
     fn anatomist_c_conn_in_tx(conn_slot: u8) -> i32;
+    fn anatomist_c_memory_used() -> i64;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -203,6 +204,10 @@ pub fn simulate_power_cut(drop_unsynced_tail_frames: u32) -> Result<(), String> 
     } else {
         Err(format!("power_cut failed ({rc}): {}", c_last_error()))
     }
+}
+
+pub fn memory_used() -> i64 {
+    unsafe { anatomist_c_memory_used() }
 }
 
 pub fn arena_len(file: ArenaFile) -> u32 {

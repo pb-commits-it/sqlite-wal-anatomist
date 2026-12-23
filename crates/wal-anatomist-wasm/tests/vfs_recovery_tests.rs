@@ -1,7 +1,7 @@
 use std::sync::Mutex;
 use wal_anatomist_wasm::engine::{
-    checkpoint, corrupt_byte, exec_sql, init_engine, read_arena, simulate_power_cut, snapshot,
-    truncate_wal, CheckpointMode,
+    checkpoint, corrupt_byte, exec_sql, init_engine, memory_used, read_arena, simulate_power_cut,
+    snapshot, truncate_wal, CheckpointMode,
 };
 use wal_anatomist_wasm::wal::FrameStatus;
 use wal_anatomist_wasm::ArenaFile;
@@ -180,6 +180,43 @@ fn enforces_bounds_authorizer_blobs_utf8_and_overflow_btree_cells() {
         "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt) SELECT sum(x) FROM cnt;",
     );
     assert!(inf.is_err());
+
+    // Regression: MEMSTATUS is enabled so sqlite3_memory_used() tracks live heap
+    // and hard_heap_limit64(32 MiB) rejects runaway allocations without crashing.
+    assert!(
+        memory_used() > 0,
+        "SQLite MEMSTATUS accounting must be active for hard_heap_limit64 enforcement"
+    );
+    // 250-row ORDER BY over 200 KiB blobs (~50 MiB) must fail cleanly under heap/temp caps.
+    let oom_order = exec_sql(
+        0,
+        "WITH RECURSIVE r(n, b) AS (\
+           SELECT 1, randomblob(200000) \
+           UNION ALL \
+           SELECT n + 1, randomblob(200000) FROM r WHERE n < 250\
+         ) SELECT count(*) FROM (SELECT b FROM r ORDER BY b);",
+    );
+    assert!(
+        oom_order.is_err(),
+        "50 MiB ORDER BY randomblob query must fail cleanly under heap/temp caps"
+    );
+    // A single-row query holding >32 MiB in live result registers hits SQLITE_NOMEM (7).
+    let mut reg_oom = String::from("SELECT ");
+    for i in 0..170 {
+        if i > 0 {
+            reg_oom.push_str(", ");
+        }
+        reg_oom.push_str("randomblob(220000)");
+    }
+    reg_oom.push(';');
+    let nomem_err = exec_sql(0, &reg_oom).expect_err("37 MiB single-row blob query must hit NOMEM");
+    assert!(
+        nomem_err.contains("(7)") || nomem_err.to_lowercase().contains("out of memory"),
+        "expected SQLITE_NOMEM (7), got: {nomem_err}"
+    );
+    // Engine remains healthy after NOMEM.
+    let ok_after = exec_sql(0, "SELECT 42;").expect("engine recovers cleanly after NOMEM");
+    assert_eq!(ok_after.rows, vec![vec![s("42")]]);
 
     let st = exec_sql(
         0,

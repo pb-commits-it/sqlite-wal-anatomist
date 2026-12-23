@@ -118,5 +118,6 @@ void     anatomist_c_shm_locks(uint16_t out_shared[SQLITE_SHM_NLOCK],
 const char *anatomist_c_last_query_json(size_t *out_len);
 const char *anatomist_c_last_error(size_t *out_len);
 int         anatomist_c_conn_in_tx(uint8_t conn_slot);
+int64_t     anatomist_c_memory_used(void);
 
 #endif /* ANATOMIST_VFS_H */

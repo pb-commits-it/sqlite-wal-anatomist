@@ -123,11 +123,18 @@ assert.equal(execSql(1, "COMMIT;"), 0);
 assert.equal(ex.anatomist_checkpoint(3), 0);
 assert.equal(ex.anatomist_arena_len(1), 0, "WAL shrinks to 0 B after Conn B commits");
 
-// Test 3: BLOB encoding & authorizer PRAGMA denial inside compiled WASM
+// Test 3: BLOB encoding, authorizer PRAGMA denial, and 32 MiB hard heap limit inside WASM
 assert.equal(execSql(0, "SELECT x'FF00CAFE', NULL;"), 0);
 const sBlob = readSnapshot();
 assert.deepEqual(sBlob.last_query.rows, [["X'FF00CAFE'", null]]);
 assert.notEqual(execSql(0, "PRAGMA journal_mode = DELETE;"), 0, "authorizer denies journal_mode mutation");
+
+const regOomSql = "SELECT " + Array.from({ length: 170 }, () => "randomblob(220000)").join(", ") + ";";
+assert.notEqual(execSql(0, regOomSql), 0, "37 MiB single-row blob query must hit SQLITE_NOMEM without trapping");
+const sNomem = readSnapshot();
+assert.match(sNomem.last_error || "", /out of memory/i, "WASM hard heap limit reports out of memory");
+assert.equal(execSql(0, "SELECT 42;"), 0, "WASM engine stays healthy after SQLITE_NOMEM");
+assert.deepEqual(readSnapshot().last_query.rows, [["42"]]);
 
 console.log(JSON.stringify({
   ok: true,
