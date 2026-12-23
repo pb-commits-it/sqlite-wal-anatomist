@@ -5,7 +5,21 @@ import { fileURLToPath } from "node:url";
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const FONTS_DIR = path.join(REPO_ROOT, "web", "fonts");
 const ASSETS_DIR = path.join(REPO_ROOT, "assets");
+const METRICS_FILE = path.join(REPO_ROOT, "web", "dist", "bundle-metrics.json");
 fs.mkdirSync(ASSETS_DIR, { recursive: true });
+
+const BUNDLE = fs.existsSync(METRICS_FILE)
+  ? JSON.parse(fs.readFileSync(METRICS_FILE, "utf8"))
+  : {
+      wasmRawBytes: 716432,
+      wasmRawKiB: 699.6,
+      wasmJsBytes: 955377,
+      wasmJsKiB: 933.0,
+      wasmJsGzipBytes: 423244,
+      wasmJsBrotliBytes: 356359,
+    };
+const GZIP_KIB = (BUNDLE.wasmJsGzipBytes / 1024).toFixed(1);
+const BROTLI_KIB = (BUNDLE.wasmJsBrotliBytes / 1024).toFixed(1);
 
 function woff2DataUri(filename) {
   const buf = fs.readFileSync(path.join(FONTS_DIR, filename));
@@ -121,7 +135,7 @@ ${FONT_CSS}
   <!-- Stage 4 -->
   <rect x="982" y="138" width="258" height="196" fill="${c.paperHi}" stroke="${c.ink}" stroke-width="1.2"/>
   <rect x="982" y="138" width="258" height="30" fill="${c.cySoft}" stroke="${c.cy}" stroke-width="1"/>
-  <text x="994" y="158" class="mono" font-size="11.5" font-weight="600" fill="${c.cy}" data-max-w="234">4 · OFFLINE ATLAS UI</text>
+  <text x="994" y="158" class="mono" font-size="11.5" font-weight="600" fill="${c.cy}" data-max-w="234">4 · OFFLINE STATIC UI</text>
   <text x="994" y="190" class="sans" font-size="13" font-weight="600" fill="${c.ink}" data-max-w="234">Zero-Network Static Bundle</text>
   <text x="994" y="212" class="mono" font-size="11" fill="${c.ink2}" data-max-w="234">Hero WAL strip + aReadMark pin</text>
   <text x="994" y="232" class="mono" font-size="11" fill="${c.ink2}" data-max-w="234">Synced Hex &lt;-&gt; Struct Loupe</text>
@@ -163,9 +177,9 @@ ${FONT_CSS}
   <!-- Artifact Size Summary Card -->
   <rect x="862" y="384" width="378" height="96" fill="${c.paperHi}" stroke="${c.ink}" stroke-width="1.2"/>
   <text x="876" y="406" class="mono" font-size="11.5" font-weight="600" fill="${c.ink}" data-max-w="350">MEASURED ARTIFACT SIZES (BUDGET &lt;1.1 MB)</text>
-  <text x="876" y="428" class="mono" font-size="10.5" fill="${c.ink2}" data-max-w="350">Standalone .wasm (-Oz):  699.6 KiB (716,432 B)</text>
-  <text x="876" y="446" class="mono" font-size="10.5" fill="${c.ink2}" data-max-w="350">Base64 JS module (raw):  933.0 KiB (955,377 B)</text>
-  <text x="876" y="464" class="mono" font-size="10.5" font-weight="600" fill="${c.cy}" data-max-w="350">Transfer: 413.3 KiB gzip · 348.0 KiB brotli</text>
+  <text x="876" y="428" class="mono" font-size="10.5" fill="${c.ink2}" data-max-w="350">Standalone .wasm (-Oz):  ${Number(BUNDLE.wasmRawKiB).toFixed(1)} KiB (${BUNDLE.wasmRawBytes.toLocaleString("en-US")} B)</text>
+  <text x="876" y="446" class="mono" font-size="10.5" fill="${c.ink2}" data-max-w="350">Base64 JS module (raw):  ${Number(BUNDLE.wasmJsKiB).toFixed(1)} KiB (${BUNDLE.wasmJsBytes.toLocaleString("en-US")} B)</text>
+  <text x="876" y="464" class="mono" font-size="10.5" font-weight="600" fill="${c.cy}" data-max-w="350">Transfer: ${GZIP_KIB} KiB gzip · ${BROTLI_KIB} KiB brotli</text>
 
   <!-- Section 3: Measured CPU Benchmarks (Axes start at 0 ms) -->
   <text x="40" y="516" class="mono" font-size="11" font-weight="600" fill="${c.cy}" data-max-w="1180">03 · MEASURED WASM CPU LATENCY (RYZEN 7 9700X · NODE 24.8 · MEDIAN BAR + P95 WHISKER · GPU: NOT MEASURED)</text>

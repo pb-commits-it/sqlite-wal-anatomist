@@ -57,22 +57,28 @@ export async function startStaticServer(distDir, extraRoutes = {}) {
         return;
       }
     }
-    if (!fs.existsSync(full)) {
+    const stat = fs.statSync(full, { throwIfNoEntry: false });
+    if (!stat || !stat.isFile()) {
       res.writeHead(404);
       res.end("not found");
       return;
     }
-    const e = getEntry(full);
-    const accept = req.headers["accept-encoding"] || "";
-    if (e.br && accept.includes("br")) {
-      res.writeHead(200, { "Content-Type": e.mime, "Content-Encoding": "br" });
-      res.end(e.br);
-    } else if (e.gz && accept.includes("gzip")) {
-      res.writeHead(200, { "Content-Type": e.mime, "Content-Encoding": "gzip" });
-      res.end(e.gz);
-    } else {
-      res.writeHead(200, { "Content-Type": e.mime });
-      res.end(e.raw);
+    try {
+      const e = getEntry(full);
+      const accept = req.headers["accept-encoding"] || "";
+      if (e.br && accept.includes("br")) {
+        res.writeHead(200, { "Content-Type": e.mime, "Content-Encoding": "br" });
+        res.end(e.br);
+      } else if (e.gz && accept.includes("gzip")) {
+        res.writeHead(200, { "Content-Type": e.mime, "Content-Encoding": "gzip" });
+        res.end(e.gz);
+      } else {
+        res.writeHead(200, { "Content-Type": e.mime });
+        res.end(e.raw);
+      }
+    } catch {
+      res.writeHead(500);
+      res.end("internal error");
     }
   });
   await new Promise((r) => server.listen(0, "127.0.0.1", r));

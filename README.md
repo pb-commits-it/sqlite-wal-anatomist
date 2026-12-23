@@ -28,7 +28,7 @@ SQLite's Write-Ahead Log is widely deployed yet opaque when failures happen:
   - `btree.rs` + `record.rs`: 100-byte DB header, 4 KB table/index leaf & interior B-tree pages, big-endian Huffman varints, SQLite overflow-page local payload calculation (`X`/`M`/`K`), and cell record previews.
   - `wal.rs`: 32-byte WAL header (`0x377f0682` LE / `0x377f0683` BE), 4,120-byte frame headers, rolling `walChecksumBytes` verification, zero-page and salt-mismatch detection, and exact `ByteSpan` offset maps.
   - `shm.rs`: dual 48-byte `WalIndexHdr` copies (`[0..96)`) with native-endian checksum verification and 40-byte `WalCkptInfo` (`nBackfill`, `aReadMark[0..5]`, `aLock[0..8]`, `nBackfillAttempted`).
-- **Offline static UI (`web/`):** Zero runtime third-party dependencies, bundled local `.woff2` fonts (`Instrument Serif`, `Inter Tight`, `IBM Plex Mono`), light (`#EDEBE6`) and dark (`#0A1834`) themes, `?theme=light|dark&still=1&scenario=torn-frame|reader-pin|mid-truncate` deterministic URL flags, and strict CSP (`default-src 'self'; connect-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; font-src 'self'; img-src 'self' data:;`). Because `connect-src 'none'` blocks even same-origin `fetch()`, the compiled `.wasm` binary is embedded in a same-origin static JS module (`web/dist/wal-wasm.js`) so the page executes with `0` `fetch`/`XHR` requests and `0` external requests.
+- **Offline static UI (`web/`):** Zero runtime third-party dependencies, bundled local `.woff2` fonts (`Instrument Serif`, `Inter Tight`, `IBM Plex Mono`), light (`#EDEBE6`) and dark (`#0A1834`) themes, `?theme=light|dark&still=1&scenario=torn-frame|reader-pin|mid-truncate` deterministic URL flags, and strict CSP (`default-src 'self'; connect-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; font-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; object-src 'none';`). Because `connect-src 'none'` blocks even same-origin `fetch()`, the compiled `.wasm` binary is embedded in a same-origin static JS module (`web/dist/wal-wasm.js`) so the page executes with `0` `fetch`/`XHR` requests and `0` external requests. When self-hosting behind an HTTP server or CDN, add an HTTP `Content-Security-Policy: frame-ancestors 'none'` response header (meta CSP tags cannot set `frame-ancestors`).
 
 ## Measured Bundle Sizes & CPU Benchmarks
 
@@ -52,8 +52,9 @@ Recorded on Linux x86_64 (`AMD Ryzen 7 9700X 8-Core Processor`, 16 threads, Node
 | Single SQL commit + Rust WAL/SHM/B-tree decode (`n = 100`) | **0.23 ms** p50 | p95 `1.66 ms` (range `0.18–4.30 ms`) |
 | `walIndexRecover()` power-cut recovery, 5-frame torn WAL (`n = 20`) | **0.42 ms** p50 | p95 `6.14 ms` (range `0.33–6.14 ms`) |
 | `walIndexRecover()` power-cut recovery, 50-frame WAL (`n = 20`) | **1.02 ms** p50 | p95 `4.77 ms` (range `0.87–4.77 ms`) |
-| 12-state CDP verification (6 viewports × light/dark) + `ubuntu:24.04` DejaVu-only container | **12/12 PASS** | `0px` overflow, `0` console errors, `0` external/fetch reqs, `0` `axe-core` violations |
-| Lighthouse (`13.9.1`, light + dark) | **Desktop 1.00 / 1.00 / 1.00** · **Mobile 0.99 / 1.00 / 1.00** | Perf / Accessibility / Best Practices; `0.000` CLS |
+| 12-state CDP verification (6 viewports × light/dark) | **12/12 PASS** | Automated in `./scripts/verify.sh`; `0px` overflow, `0` console errors, `0` external/fetch reqs, `0` `axe-core` violations |
+| DejaVu-only `ubuntu:24.04` container check *(measured 2026-12-23)* | **12/12 PASS** | `docker run ubuntu:24.04` with only `fonts-dejavu-core` + `verify_ui_cdp.mjs`; `73/73` SVG texts `>= 8%` headroom |
+| Lighthouse `13.9.1` *(measured 2026-12-23, light + dark)* | **Desktop 1.00 / 1.00 / 1.00** · **Mobile 0.99 / 1.00 / 1.00** | Perf / Accessibility / Best Practices against Brotli-compressed `127.0.0.1` server; `0.000` CLS |
 | GPU acceleration | **not measured** | CPU-only build and verification |
 
 ## Security & Untrusted Input Hardening
@@ -75,7 +76,7 @@ Requirements: Rust `1.85.0` (`wasm32-wasip1`, `rustfmt`, `clippy`), Node `22+`, 
 # Reproduce CPU latency benchmarks
 node tools/bench_wasm.mjs dist/wal_anatomist.wasm
 
-# Regenerate light/dark WOFF2-embedded Atlas SVG plates
+# Regenerate light/dark WOFF2-embedded SVG architecture plates
 node tools/generate_plates.mjs
 ```
 
@@ -93,4 +94,9 @@ python3 -m http.server 8080 --bind 127.0.0.1 --directory web/dist
 
 ## License
 
-MIT (`LICENSE`). The upstream SQLite `3.49.2` amalgamation is dedicated to the public domain by its authors.
+MIT (`LICENSE`).
+
+### Third-Party Assets
+
+- Upstream SQLite `3.49.2` amalgamation (`sqlite3.c`, `sqlite3.h`, verified against `csrc/SQLITE_SHA256.txt`) is dedicated to the public domain by its authors.
+- Bundled web fonts (`web/fonts/*.woff2`, also embedded in `assets/architecture-{light,dark}.svg`) — **Instrument Serif**, **Inter Tight**, and **IBM Plex Mono** — are redistributed under the **SIL Open Font License 1.1** (`web/fonts/OFL-LICENSE.txt`).

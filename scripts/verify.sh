@@ -31,21 +31,22 @@ echo "==> Headless Node.js WASM recovery & multi-connection SHM lock tests"
 node "${ROOT}/tools/test_wasm_headless.mjs" "${ROOT}/dist/wal_anatomist.wasm"
 
 echo "==> Build offline static web bundle (TypeScript + esbuild + embedded WASM)"
-if [ ! -d "${ROOT}/web/node_modules/esbuild" ]; then
+if [ "${CI:-}" = "true" ] || [ ! -d "${ROOT}/web/node_modules/esbuild" ] || [ "${ROOT}/web/package-lock.json" -nt "${ROOT}/web/node_modules/.package-lock.json" ]; then
   npm ci --include=dev --prefix "${ROOT}/web"
 fi
 npm run build --prefix "${ROOT}/web"
 
+CHROME_LOCK="${CHROME_LOCK_FILE:-/tmp/sqlite-wal-anatomist-chrome.lock}"
 echo "==> Headless Chrome DOM + WASM live scenario, inspector, and 12-state CDP + axe-core tests"
-flock /tmp/field-ui-chrome.lock node "${ROOT}/tools/test_wasm_dom.mjs" "${ROOT}/web/dist"
-flock /tmp/field-ui-chrome.lock node "${ROOT}/tools/test_inspector_scenarios.mjs" "${ROOT}/web/dist"
-flock /tmp/field-ui-chrome.lock node "${ROOT}/tools/verify_ui_cdp.mjs" "${ROOT}/web/dist"
+flock "${CHROME_LOCK}" node "${ROOT}/tools/test_wasm_dom.mjs" "${ROOT}/web/dist"
+flock "${CHROME_LOCK}" node "${ROOT}/tools/test_inspector_scenarios.mjs" "${ROOT}/web/dist"
+flock "${CHROME_LOCK}" node "${ROOT}/tools/verify_ui_cdp.mjs" "${ROOT}/web/dist"
 
 echo "==> Ensure & run pinned security scanners (gitleaks + cargo-audit + npm audit)"
 "${ROOT}/scripts/install_toolchain.sh" security
 gitleaks dir --redact --exit-code 1 --no-banner .
 gitleaks git --redact --exit-code 1 --no-banner .
 cargo-audit audit
-npm audit --prefix "${ROOT}/web" --omit=dev --audit-level=high
+npm audit --prefix "${ROOT}/web" --audit-level=high
 
 echo "verify.sh: ALL CHECKS PASSED"

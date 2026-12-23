@@ -53,9 +53,14 @@ function initTabs(): void {
   tabs.forEach((tab, idx) => {
     tab.addEventListener("click", () => activateTabById(tab.id));
     tab.addEventListener("keydown", (ev) => {
-      if (ev.key === "ArrowRight" || ev.key === "ArrowLeft") {
+      let nextIdx: number | null = null;
+      if (ev.key === "ArrowRight") nextIdx = (idx + 1) % tabs.length;
+      else if (ev.key === "ArrowLeft") nextIdx = (idx + tabs.length - 1) % tabs.length;
+      else if (ev.key === "Home") nextIdx = 0;
+      else if (ev.key === "End") nextIdx = tabs.length - 1;
+      if (nextIdx !== null) {
         ev.preventDefault();
-        const next = tabs[(idx + (ev.key === "ArrowRight" ? 1 : tabs.length - 1)) % tabs.length];
+        const next = tabs[nextIdx];
         activateTabById(next.id);
         next.focus();
       }
@@ -83,6 +88,11 @@ async function boot(): Promise<void> {
   let scrubIndex = Math.max(0, state.snapshot.vfs_events.length - 1);
   let lastDiff: CheckpointDiffEntry | null = null;
 
+  const initialUndoStack = (s: ScenarioRunState) =>
+    s.stagedFlipOffset !== null && s.stagedFlipOrig !== null
+      ? [{ file: ArenaFile.Wal, offset: s.stagedFlipOffset, prevVal: s.stagedFlipOrig, nextVal: s.stagedFlipOrig ^ 0x01 }]
+      : [];
+
   const initF4Off = state.snapshot.wal?.frames[3]?.file_offset ?? 0;
   const hex: HexLoupeState = {
     arena: ArenaFile.Wal,
@@ -90,7 +100,7 @@ async function boot(): Promise<void> {
     activeSpanField: state.stagedFlipOffset !== null ? "f4.cksum" : "wal.magic",
     stagedWalOffset: state.stagedFlipOffset,
     dbWriteUnlocked: false,
-    undoStack: [],
+    undoStack: initialUndoStack(state),
     note: "",
   };
 
@@ -161,7 +171,8 @@ async function boot(): Promise<void> {
     hex.windowStart = state.stagedFlipOffset !== null ? f4Off : 0;
     hex.activeSpanField = state.stagedFlipOffset !== null ? "f4.cksum" : "wal.magic";
     hex.stagedWalOffset = state.stagedFlipOffset;
-    hex.undoStack = [];
+    hex.dbWriteUnlocked = false;
+    hex.undoStack = initialUndoStack(state);
     hex.note = "";
     lastDiff = null;
     renderAll();

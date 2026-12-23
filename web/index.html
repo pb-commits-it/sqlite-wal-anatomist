@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="description" content="Real SQLite 3.49.2 compiled to WebAssembly over an instrumented sqlite3_vfs for frame-by-frame WAL checksum, SHM aReadMark, and B-tree recovery inspection.">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; font-src 'self'; img-src 'self' data:;">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; font-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; object-src 'none';">
   <title>sqlite-wal-anatomist · Live SQLite WAL &amp; Recovery Inspector</title>
   <link rel="icon" type="image/svg+xml" href="./favicon.svg">
   <link rel="preload" href="./fonts/instrument-serif-latin-400-normal.woff2" as="font" type="font/woff2" crossorigin>
@@ -169,7 +169,7 @@
               <button id="btn-exec-sql" class="btn btn-primary" type="button">Execute SQL</button>
             </div>
             <label class="sr-only" for="sql-input">SQL statement</label>
-            <textarea id="sql-input" class="sql-input mono" rows="3" spellcheck="false">SELECT id, account, amount FROM ledger ORDER BY id;</textarea>
+            <textarea id="sql-input" class="sql-input mono" rows="3" maxlength="65536" spellcheck="false">SELECT id, account, amount FROM ledger ORDER BY id;</textarea>
             <div id="sql-result" class="sql-result" aria-live="polite"></div>
           </div>
 

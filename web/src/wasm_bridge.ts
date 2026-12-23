@@ -140,6 +140,7 @@ export class WalEngine {
   execSql(connSlot: number, sql: string): number {
     const raw = this.enc.encode(sql);
     if (raw.length === 0) return -1;
+    if (raw.length > 65536) return -3;
     const ptr = this.ex.anatomist_alloc(raw.length);
     if (ptr === 0) return -1;
     this.memU8().set(raw, ptr);

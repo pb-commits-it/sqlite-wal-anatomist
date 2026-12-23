@@ -99,15 +99,15 @@ export function renderHeroWalStrip(
       btn.setAttribute("aria-pressed", String(cb.selectedFrame === f.index));
       btn.addEventListener("click", () => cb.onSelectFrame(f.index));
 
-      const top = el("div", "cell-top");
+      const top = el("span", "cell-top");
       top.append(
         el("span", "", `F${f.index} · pg ${f.page_no}`),
         el("span", "", `+0x${f.file_offset.toString(16)}`)
       );
-      const kv = el("div", "cell-kv");
+      const kv = el("span", "cell-kv");
       kv.textContent =
         `db_size ${f.db_size_on_commit}\ns0 ${hex32(f.stored_checksum[0])}\nexp ${hex32(f.expected_checksum[0])}`;
-      const flag = el("div", "cell-flag", statusBadge(f.status, f.is_commit));
+      const flag = el("span", "cell-flag", statusBadge(f.status, f.is_commit));
       btn.append(top, kv, flag);
       stripEl.append(btn);
     }

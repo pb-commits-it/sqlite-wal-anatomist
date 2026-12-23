@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { launchHeadlessChrome, startStaticServer } from "./cdp_helper.mjs";
 
 const args = process.argv.slice(2);
@@ -11,15 +12,15 @@ for (let i = 0; i < args.length; i++) {
   else if (!args[i].startsWith("--")) DIST_DIR = path.resolve(args[i]);
 }
 
-const REPO_ROOT = path.resolve(DIST_DIR, "../..");
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const AXE_PATH = path.join(REPO_ROOT, "web", "node_modules", "axe-core", "axe.min.js");
 const PLATE_LIGHT = path.join(REPO_ROOT, "assets", "architecture-light.svg");
 const PLATE_DARK = path.join(REPO_ROOT, "assets", "architecture-dark.svg");
 
 assert.ok(fs.existsSync(path.join(DIST_DIR, "index.html")), `Missing web/dist at ${DIST_DIR}`);
 assert.ok(fs.existsSync(AXE_PATH), `Missing local axe-core at ${AXE_PATH}`);
-assert.ok(fs.existsSync(PLATE_LIGHT), `Missing light Atlas SVG plate at ${PLATE_LIGHT}`);
-assert.ok(fs.existsSync(PLATE_DARK), `Missing dark Atlas SVG plate at ${PLATE_DARK}`);
+assert.ok(fs.existsSync(PLATE_LIGHT), `Missing light architecture SVG plate at ${PLATE_LIGHT}`);
+assert.ok(fs.existsSync(PLATE_DARK), `Missing dark architecture SVG plate at ${PLATE_DARK}`);
 
 for (const plate of [PLATE_LIGHT, PLATE_DARK]) {
   const txt = fs.readFileSync(plate, "utf8");

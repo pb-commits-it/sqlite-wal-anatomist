@@ -41,9 +41,9 @@ jobs:
         run: |
           npm ci --include=dev --prefix web
           npm run build --prefix web
-          flock /tmp/field-ui-chrome.lock node tools/test_wasm_dom.mjs web/dist
-          flock /tmp/field-ui-chrome.lock node tools/test_inspector_scenarios.mjs web/dist
-          flock /tmp/field-ui-chrome.lock node tools/verify_ui_cdp.mjs web/dist
+          flock /tmp/sqlite-wal-anatomist-chrome.lock node tools/test_wasm_dom.mjs web/dist
+          flock /tmp/sqlite-wal-anatomist-chrome.lock node tools/test_inspector_scenarios.mjs web/dist
+          flock /tmp/sqlite-wal-anatomist-chrome.lock node tools/verify_ui_cdp.mjs web/dist
 
   security:
     runs-on: ubuntu-24.04
@@ -64,5 +64,5 @@ jobs:
           .toolchain/bin/gitleaks git --redact --exit-code 1 --no-banner .
       - name: Run cargo audit
         run: .toolchain/bin/cargo-audit audit
-      - name: Run npm dependency audit
-        run: npm audit --prefix web --omit=dev --audit-level=high
+      - name: Run npm dependency audit (all build & test packages)
+        run: npm audit --prefix web --audit-level=high

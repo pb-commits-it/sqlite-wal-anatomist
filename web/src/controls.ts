@@ -55,6 +55,9 @@ export function bindControls(ctx: ControllerCtx): void {
 
   document.getElementById("btn-power-cut")?.addEventListener("click", () => {
     const next = executePowerCutRecovery(engine, ctx.getState());
+    hex.undoStack = [];
+    hex.stagedWalOffset = null;
+    hex.note = "Power cut completed — prior byte undo history cleared.";
     ctx.setState(next);
     ctx.setSelectedFrame(next.snapshot.wal?.first_invalid_frame ?? next.snapshot.wal?.last_valid_commit_frame ?? 1);
     ctx.setScrubIndex(Math.max(0, next.snapshot.vfs_events.length - 1));
@@ -75,10 +78,15 @@ export function bindControls(ctx: ControllerCtx): void {
     const rec = hex.undoStack.pop();
     if (!rec) return;
     if (engine.corruptByte(rec.file, rec.offset, rec.prevVal) === 0) {
+      if (rec.file === ArenaFile.Wal && hex.stagedWalOffset === rec.offset) {
+        hex.stagedWalOffset = null;
+      }
       hex.note = `Reverted byte +0x${rec.offset.toString(16)} back to 0x${rec.prevVal.toString(16).padStart(2, "0")}`;
       ctx.setState({ ...ctx.getState(), snapshot: engine.snapshot() });
-      ctx.renderAll();
+    } else {
+      hex.note = `Could not revert byte +0x${rec.offset.toString(16)} (arena length changed).`;
     }
+    ctx.renderAll();
   });
 
   document.getElementById("btn-flip-frame")?.addEventListener("click", () => {
@@ -132,11 +140,12 @@ export function bindControls(ctx: ControllerCtx): void {
     const slot = Number(connSel.value) || 0;
     const rc = engine.execSql(slot, sql);
     const snap = engine.snapshot();
+    const errText = rc === -3 ? "SQL exceeds 64 KiB cap" : snap.last_error ?? `rc=${rc}`;
     ctx.setState({
       ...ctx.getState(),
       banner: rc === 0
         ? `Conn ${slot === 0 ? "A" : "B"} executed SQL · WAL=${snap.wal_len.toLocaleString()} B`
-        : `Conn ${slot === 0 ? "A" : "B"} error: ${snap.last_error ?? `rc=${rc}`}`,
+        : `Conn ${slot === 0 ? "A" : "B"} error: ${errText}`,
       bannerAlert: rc !== 0 || snap.wal?.first_invalid_frame !== null,
       snapshot: snap,
     });

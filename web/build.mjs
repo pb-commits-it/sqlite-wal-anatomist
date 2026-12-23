@@ -62,7 +62,7 @@ fs.copyFileSync(path.join(WEB_DIR, "index.html"), path.join(DIST_DIR, "index.htm
 fs.copyFileSync(path.join(WEB_DIR, "styles.css"), path.join(DIST_DIR, "styles.css"));
 fs.copyFileSync(path.join(WEB_DIR, "favicon.svg"), path.join(DIST_DIR, "favicon.svg"));
 for (const f of fs.readdirSync(path.join(WEB_DIR, "fonts"))) {
-  if (f.endsWith(".woff2")) {
+  if (f.endsWith(".woff2") || f.endsWith(".txt")) {
     fs.copyFileSync(path.join(WEB_DIR, "fonts", f), path.join(DIST_DIR, "fonts", f));
   }
 }

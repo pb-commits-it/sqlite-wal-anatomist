@@ -82,7 +82,7 @@
   <!-- Stage 4 -->
   <rect x="982" y="138" width="258" height="196" fill="#10224A" stroke="#E9E6DD" stroke-width="1.2"/>
   <rect x="982" y="138" width="258" height="30" fill="#1B3368" stroke="#88AEFF" stroke-width="1"/>
-  <text x="994" y="158" class="mono" font-size="11.5" font-weight="600" fill="#88AEFF" data-max-w="234">4 · OFFLINE ATLAS UI</text>
+  <text x="994" y="158" class="mono" font-size="11.5" font-weight="600" fill="#88AEFF" data-max-w="234">4 · OFFLINE STATIC UI</text>
   <text x="994" y="190" class="sans" font-size="13" font-weight="600" fill="#E9E6DD" data-max-w="234">Zero-Network Static Bundle</text>
   <text x="994" y="212" class="mono" font-size="11" fill="#C4C7D1" data-max-w="234">Hero WAL strip + aReadMark pin</text>
   <text x="994" y="232" class="mono" font-size="11" fill="#C4C7D1" data-max-w="234">Synced Hex &lt;-&gt; Struct Loupe</text>
