@@ -135,6 +135,11 @@ const sNomem = readSnapshot();
 assert.match(sNomem.last_error || "", /out of memory/i, "WASM hard heap limit reports out of memory");
 assert.equal(execSql(0, "SELECT 42;"), 0, "WASM engine stays healthy after SQLITE_NOMEM");
 assert.deepEqual(readSnapshot().last_query.rows, [["42"]]);
+assert.throws(
+  () => ex.memory.grow(1024),
+  RangeError,
+  "WASM linear memory must be capped at <= 64 MiB (--max-memory=67108864)"
+);
 
 console.log(JSON.stringify({
   ok: true,

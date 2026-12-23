@@ -195,10 +195,14 @@ fn enforces_bounds_authorizer_blobs_utf8_and_overflow_btree_cells() {
            UNION ALL \
            SELECT n + 1, randomblob(200000) FROM r WHERE n < 250\
          ) SELECT count(*) FROM (SELECT b FROM r ORDER BY b);",
-    );
+    )
+    .expect_err("50 MiB ORDER BY randomblob query must fail cleanly under heap/temp caps");
     assert!(
-        oom_order.is_err(),
-        "50 MiB ORDER BY randomblob query must fail cleanly under heap/temp caps"
+        oom_order.contains("(7)")
+            || oom_order.contains("(13)")
+            || oom_order.to_lowercase().contains("out of memory")
+            || oom_order.to_lowercase().contains("full"),
+        "expected SQLITE_NOMEM (7) or SQLITE_FULL (13) from sorter cap, got: {oom_order}"
     );
     // A single-row query holding >32 MiB in live result registers hits SQLITE_NOMEM (7).
     let mut reg_oom = String::from("SELECT ");

@@ -19,6 +19,7 @@ WASM_OPT_SHA="d66c6724c07334155720eb2def29c434dcaaf741ce859b4f7f389e22674f9c4a"
 SQLITE_ZIP_SHA="921fc725517a694df7df38a2a3dfede6684024b5788d9de464187c612afb5918"
 
 CLEANUP_DIRS=()
+MK_TMP=""
 cleanup() {
   for d in "${CLEANUP_DIRS[@]:-}"; do
     if [ -n "${d}" ] && [ -d "${d}" ]; then
@@ -29,10 +30,8 @@ cleanup() {
 trap cleanup EXIT
 
 make_tmp() {
-  local d
-  d="$(mktemp -d)"
-  CLEANUP_DIRS+=("${d}")
-  printf '%s' "${d}"
+  MK_TMP="$(mktemp -d)"
+  CLEANUP_DIRS+=("${MK_TMP}")
 }
 
 download_verified() {
@@ -60,16 +59,17 @@ install_gitleaks() {
   if bin_hash_matches "${bin}" "${GITLEAKS_BIN_SHA}"; then
     return 0
   fi
-  local tmp
-  tmp="$(make_tmp)"
+  make_tmp
+  local tmp="${MK_TMP}"
   download_verified \
     "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz" \
     "${GITLEAKS_SHA}" "${tmp}/gitleaks.tar.gz"
   local member
   member="$(tar -tzf "${tmp}/gitleaks.tar.gz" | grep -E '(^|/)gitleaks$' | head -n 1)"
-  tar -xzf "${tmp}/gitleaks.tar.gz" -O "${member}" > "${bin}"
-  chmod +x "${bin}"
-  bin_hash_matches "${bin}" "${GITLEAKS_BIN_SHA}"
+  tar -xzf "${tmp}/gitleaks.tar.gz" -O "${member}" > "${tmp}/gitleaks"
+  chmod +x "${tmp}/gitleaks"
+  bin_hash_matches "${tmp}/gitleaks" "${GITLEAKS_BIN_SHA}"
+  mv -f "${tmp}/gitleaks" "${bin}"
 }
 
 install_cargo_audit() {
@@ -77,16 +77,17 @@ install_cargo_audit() {
   if bin_hash_matches "${bin}" "${CARGO_AUDIT_BIN_SHA}"; then
     return 0
   fi
-  local tmp
-  tmp="$(make_tmp)"
+  make_tmp
+  local tmp="${MK_TMP}"
   download_verified \
     "https://github.com/rustsec/rustsec/releases/download/cargo-audit%2Fv0.23.0/cargo-audit-x86_64-unknown-linux-musl-v0.23.0.tgz" \
     "${CARGO_AUDIT_SHA}" "${tmp}/cargo-audit.tgz"
   local member
   member="$(tar -tzf "${tmp}/cargo-audit.tgz" | grep -E '(^|/)cargo-audit$' | head -n 1)"
-  tar -xzf "${tmp}/cargo-audit.tgz" -O "${member}" > "${bin}"
-  chmod +x "${bin}"
-  bin_hash_matches "${bin}" "${CARGO_AUDIT_BIN_SHA}"
+  tar -xzf "${tmp}/cargo-audit.tgz" -O "${member}" > "${tmp}/cargo-audit"
+  chmod +x "${tmp}/cargo-audit"
+  bin_hash_matches "${tmp}/cargo-audit" "${CARGO_AUDIT_BIN_SHA}"
+  mv -f "${tmp}/cargo-audit" "${bin}"
 }
 
 install_wasi_sdk() {
@@ -94,15 +95,16 @@ install_wasi_sdk() {
   if stamp_matches "${stamp}" "${WASI_SDK_SHA}" && bin_hash_matches "${TC}/wasi-sdk/bin/clang" "${WASI_CLANG_SHA}"; then
     return 0
   fi
-  local tmp
-  tmp="$(make_tmp)"
+  make_tmp
+  local tmp="${MK_TMP}"
   download_verified \
     "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-25/wasi-sdk-25.0-x86_64-linux.tar.gz" \
     "${WASI_SDK_SHA}" "${tmp}/wasi-sdk.tar.gz"
+  mkdir -p "${tmp}/extracted"
+  tar -xzf "${tmp}/wasi-sdk.tar.gz" -C "${tmp}/extracted" --strip-components=1
+  bin_hash_matches "${tmp}/extracted/bin/clang" "${WASI_CLANG_SHA}"
   rm -rf "${TC}/wasi-sdk"
-  mkdir -p "${TC}/wasi-sdk"
-  tar -xzf "${tmp}/wasi-sdk.tar.gz" -C "${TC}/wasi-sdk" --strip-components=1
-  bin_hash_matches "${TC}/wasi-sdk/bin/clang" "${WASI_CLANG_SHA}"
+  mv "${tmp}/extracted" "${TC}/wasi-sdk"
   printf '%s\n' "${WASI_SDK_SHA}" > "${stamp}"
 }
 
@@ -111,15 +113,16 @@ install_binaryen() {
   if stamp_matches "${stamp}" "${BINARYEN_SHA}" && bin_hash_matches "${TC}/binaryen/bin/wasm-opt" "${WASM_OPT_SHA}"; then
     return 0
   fi
-  local tmp
-  tmp="$(make_tmp)"
+  make_tmp
+  local tmp="${MK_TMP}"
   download_verified \
     "https://github.com/WebAssembly/binaryen/releases/download/version_123/binaryen-version_123-x86_64-linux.tar.gz" \
     "${BINARYEN_SHA}" "${tmp}/binaryen.tar.gz"
+  mkdir -p "${tmp}/extracted"
+  tar -xzf "${tmp}/binaryen.tar.gz" -C "${tmp}/extracted" --strip-components=1
+  bin_hash_matches "${tmp}/extracted/bin/wasm-opt" "${WASM_OPT_SHA}"
   rm -rf "${TC}/binaryen"
-  mkdir -p "${TC}/binaryen"
-  tar -xzf "${tmp}/binaryen.tar.gz" -C "${TC}/binaryen" --strip-components=1
-  bin_hash_matches "${TC}/binaryen/bin/wasm-opt" "${WASM_OPT_SHA}"
+  mv "${tmp}/extracted" "${TC}/binaryen"
   printf '%s\n' "${BINARYEN_SHA}" > "${stamp}"
 }
 
@@ -130,21 +133,24 @@ install_sqlite() {
      (cd "${sq_dir}" && sha256sum --strict -c "${ROOT}/csrc/SQLITE_SHA256.txt" >/dev/null 2>&1); then
     return 0
   fi
-  local tmp
-  tmp="$(make_tmp)"
+  make_tmp
+  local tmp="${MK_TMP}"
   download_verified \
     "https://www.sqlite.org/2025/sqlite-amalgamation-3490200.zip" \
     "${SQLITE_ZIP_SHA}" "${tmp}/sqlite-amalgamation.zip"
-  python3 - "${tmp}/sqlite-amalgamation.zip" "${sq_dir}" <<'PY'
+  python3 - "${tmp}/sqlite-amalgamation.zip" "${tmp}/sq" <<'PY'
 import pathlib, sys, zipfile
 zf_path, out_dir = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+out_dir.mkdir(parents=True, exist_ok=True)
 with zipfile.ZipFile(zf_path) as zf:
     for name in zf.namelist():
         base = pathlib.Path(name).name
         if base in ("sqlite3.c", "sqlite3.h"):
             (out_dir / base).write_bytes(zf.read(name))
 PY
-  (cd "${sq_dir}" && sha256sum --strict -c "${ROOT}/csrc/SQLITE_SHA256.txt")
+  (cd "${tmp}/sq" && sha256sum --strict -c "${ROOT}/csrc/SQLITE_SHA256.txt")
+  mv -f "${tmp}/sq/sqlite3.c" "${sq_dir}/sqlite3.c"
+  mv -f "${tmp}/sq/sqlite3.h" "${sq_dir}/sqlite3.h"
 }
 
 case "${MODE}" in
