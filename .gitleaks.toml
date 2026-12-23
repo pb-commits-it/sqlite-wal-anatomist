@@ -4,8 +4,8 @@ title = "sqlite-wal-anatomist gitleaks configuration"
 useDefault = true
 
 [[allowlists]]
-description = "Exclude gitignored downloaded pinned toolchains and SHA-256-verified upstream SQLite amalgamation"
+description = "Exclude root-level gitignored pinned toolchains and Cargo target directory"
 paths = [
-  '''(^|/)\.toolchain/''',
-  '''(^|/)target/''',
+  '''^\.toolchain/''',
+  '''^target/''',
 ]

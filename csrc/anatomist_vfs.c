@@ -91,12 +91,23 @@ static int vfs_file_size(sqlite3_file *pFile, sqlite3_int64 *pSize) {
 static int vfs_lock(sqlite3_file *pFile, int eLock) {
   AnatomistFile *f = (AnatomistFile *)pFile;
   if (f->file_kind != ANATOMIST_FILE_MAIN || f->handle_id < 0) return SQLITE_OK;
+  int has_other_shared = 0;
   for (int i = 0; i < ANATOMIST_MAX_HANDLES; i++) {
     if (!g_arena.handle_used[i] || i == f->handle_id) continue;
     int other = g_arena.handle_lock_level[i];
-    if (eLock >= SQLITE_LOCK_EXCLUSIVE && other >= SQLITE_LOCK_SHARED) return SQLITE_BUSY;
+    if (eLock >= SQLITE_LOCK_EXCLUSIVE && other >= SQLITE_LOCK_SHARED) {
+      has_other_shared = 1;
+      if (other >= SQLITE_LOCK_PENDING) return SQLITE_BUSY;
+    }
     if (eLock >= SQLITE_LOCK_RESERVED && other >= SQLITE_LOCK_RESERVED) return SQLITE_BUSY;
     if (eLock >= SQLITE_LOCK_SHARED && other >= SQLITE_LOCK_PENDING) return SQLITE_BUSY;
+  }
+  if (eLock >= SQLITE_LOCK_EXCLUSIVE && has_other_shared) {
+    /* Retain PENDING on contention matching unixLock so new readers cannot starve writer. */
+    if (g_arena.handle_lock_level[f->handle_id] < SQLITE_LOCK_PENDING) {
+      g_arena.handle_lock_level[f->handle_id] = SQLITE_LOCK_PENDING;
+    }
+    return SQLITE_BUSY;
   }
   g_arena.handle_lock_level[f->handle_id] = eLock;
   anatomist_log_event(f->file_kind, "xLock", 0, 0, (uint32_t)eLock, SQLITE_OK);
@@ -152,21 +163,21 @@ static int vfs_device_characteristics(sqlite3_file *pFile) {
 
 static int vfs_shm_map(sqlite3_file *pFile, int iPg, int pgsz, int bExtend, void volatile **pp) {
   AnatomistFile *f = (AnatomistFile *)pFile;
-  if (!pp || iPg < 0 || iPg >= ANATOMIST_MAX_SHM_REGIONS || pgsz <= 0 ||
-      (size_t)pgsz > ANATOMIST_SHM_REGION_SIZE) {
+  if (!pp || iPg < 0 || iPg >= ANATOMIST_MAX_SHM_REGIONS ||
+      pgsz != (int)ANATOMIST_SHM_REGION_SIZE) {
     return SQLITE_IOERR_SHMMAP;
   }
-  if (!g_arena.shm_exists && !bExtend) {
+  if (!bExtend && (!g_arena.shm_exists || !g_arena.shm_regions[iPg])) {
     *pp = NULL;
     return SQLITE_OK;
   }
   if (!g_arena.shm_regions[iPg]) {
-    g_arena.shm_regions[iPg] = (uint8_t *)calloc(1u, (size_t)pgsz);
+    g_arena.shm_regions[iPg] = (uint8_t *)calloc(1u, ANATOMIST_SHM_REGION_SIZE);
     if (!g_arena.shm_regions[iPg]) return SQLITE_NOMEM;
   }
   g_arena.shm_exists = 1;
-  g_arena.shm_region_size = (size_t)pgsz;
-  size_t end = (size_t)(iPg + 1) * (size_t)pgsz;
+  g_arena.shm_region_size = ANATOMIST_SHM_REGION_SIZE;
+  size_t end = (size_t)(iPg + 1) * ANATOMIST_SHM_REGION_SIZE;
   if (end > g_arena.shm_len) g_arena.shm_len = end;
   if (!f->shm_mapped) {
     f->shm_mapped = 1;
@@ -179,7 +190,8 @@ static int vfs_shm_map(sqlite3_file *pFile, int iPg, int pgsz, int bExtend, void
 
 static int vfs_shm_lock(sqlite3_file *pFile, int offset, int n, int flags) {
   AnatomistFile *f = (AnatomistFile *)pFile;
-  if (offset < 0 || n <= 0 || offset + n > SQLITE_SHM_NLOCK || f->handle_id < 0) {
+  if (offset < 0 || n <= 0 || offset > SQLITE_SHM_NLOCK ||
+      n > SQLITE_SHM_NLOCK - offset || f->handle_id < 0) {
     return SQLITE_MISUSE;
   }
   int is_lock   = (flags & SQLITE_SHM_LOCK) != 0;
@@ -273,8 +285,16 @@ static int vfs_open(sqlite3_vfs *pVfs, const char *zName, sqlite3_file *pFile, i
     f->temp_slot = slot;
     anatomist_buf_truncate(&g_arena.temps[slot], 0);
   } else if (flags & SQLITE_OPEN_WAL) {
+    if (strcmp(zName, "anatomist.db-wal") != 0) {
+      anatomist_free_handle(f->handle_id);
+      return SQLITE_CANTOPEN;
+    }
     f->file_kind = ANATOMIST_FILE_WAL;
   } else {
+    if (strcmp(zName, "anatomist.db") != 0) {
+      anatomist_free_handle(f->handle_id);
+      return SQLITE_CANTOPEN;
+    }
     f->file_kind = ANATOMIST_FILE_MAIN;
   }
   f->base.pMethods = &g_io_methods;

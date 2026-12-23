@@ -65,6 +65,7 @@ function readSnapshot() {
 function execSql(slot, sql) {
   const raw = enc.encode(sql);
   const ptr = ex.anatomist_alloc(raw.length);
+  assert.ok(ptr !== 0, "anatomist_alloc returned null");
   bytes().set(raw, ptr);
   const rc = ex.anatomist_exec_sql(slot, ptr, raw.length);
   ex.anatomist_dealloc(ptr, raw.length);
@@ -73,6 +74,7 @@ function execSql(slot, sql) {
 
 function readArenaByte(file, offset) {
   const ptr = ex.anatomist_alloc(1);
+  assert.ok(ptr !== 0, "anatomist_alloc returned null");
   const rc = ex.anatomist_arena_read(file, offset, ptr, 1);
   const val = bytes()[ptr];
   ex.anatomist_dealloc(ptr, 1);
@@ -120,6 +122,12 @@ assert.ok(ex.anatomist_arena_len(1) > 0, "WAL remains non-empty while Conn B hol
 assert.equal(execSql(1, "COMMIT;"), 0);
 assert.equal(ex.anatomist_checkpoint(3), 0);
 assert.equal(ex.anatomist_arena_len(1), 0, "WAL shrinks to 0 B after Conn B commits");
+
+// Test 3: BLOB encoding & authorizer PRAGMA denial inside compiled WASM
+assert.equal(execSql(0, "SELECT x'FF00CAFE', NULL;"), 0);
+const sBlob = readSnapshot();
+assert.deepEqual(sBlob.last_query.rows, [["X'FF00CAFE'", null]]);
+assert.notEqual(execSql(0, "PRAGMA journal_mode = DELETE;"), 0, "authorizer denies journal_mode mutation");
 
 console.log(JSON.stringify({
   ok: true,

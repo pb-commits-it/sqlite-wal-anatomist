@@ -1,16 +1,21 @@
 //! Exported C/WASM ABI surface for browser and Node.js hosts.
+//!
+//! Safety contract for callers: pointers returned by `anatomist_snapshot_json_ptr()`
+//! point into an internal buffer and are invalidated by any subsequent export call
+//! or WASM `memory.grow`.
 
 #![allow(unsafe_code)]
 
 use crate::engine::{
-    checkpoint, corrupt_byte, exec_sql, init_engine, read_arena, simulate_power_cut, snapshot,
-    truncate_wal, CheckpointMode,
+    arena_len, arena_read_into, checkpoint, corrupt_byte, exec_sql, init_engine,
+    simulate_power_cut, snapshot, truncate_wal, CheckpointMode,
 };
 use crate::ArenaFile;
-use std::alloc::{alloc, dealloc, Layout};
+use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::cell::RefCell;
 
-const MAX_ALLOC_BYTES: usize = 1024 * 1024;
+/// Maximum single linear-memory allocation (matches the 4 MiB arena cap).
+const MAX_ALLOC_BYTES: usize = 4 * 1024 * 1024;
 const ERR_INVALID_ARG: i32 = -1;
 const ERR_EXEC: i32 = -2;
 const ERR_BUSY: i32 = 5;
@@ -22,7 +27,7 @@ thread_local! {
 fn refresh_snapshot() {
     let json = snapshot()
         .and_then(|s| serde_json::to_vec(&s).map_err(|e| e.to_string()))
-        .unwrap_or_else(|e| format!("{{\"error\":\"{}\"}}", e.replace('"', "'")).into_bytes());
+        .unwrap_or_else(|e| serde_json::json!({ "error": e }).to_string().into_bytes());
     SNAPSHOT_BUF.with(|buf| {
         *buf.borrow_mut() = json;
     });
@@ -36,7 +41,7 @@ pub extern "C" fn anatomist_alloc(len: usize) -> *mut u8 {
     let Ok(layout) = Layout::from_size_align(len, 1) else {
         return std::ptr::null_mut();
     };
-    unsafe { alloc(layout) }
+    unsafe { alloc_zeroed(layout) }
 }
 
 /// # Safety
@@ -63,7 +68,7 @@ pub extern "C" fn anatomist_init(page_size: u32) -> i32 {
 }
 
 /// # Safety
-/// `sql_ptr` must point to `sql_len` valid UTF-8 bytes in WASM linear memory.
+/// `sql_ptr` must point to `sql_len` valid readable bytes in WASM linear memory.
 #[no_mangle]
 pub unsafe extern "C" fn anatomist_exec_sql(
     conn_slot: u8,
@@ -73,11 +78,12 @@ pub unsafe extern "C" fn anatomist_exec_sql(
     if sql_ptr.is_null() || sql_len == 0 || sql_len > 65536 {
         return ERR_INVALID_ARG;
     }
-    let bytes = unsafe { std::slice::from_raw_parts(sql_ptr, sql_len) };
-    let Ok(sql) = std::str::from_utf8(bytes) else {
+    // Copy host buffer into owned Rust memory before C mutates linear memory.
+    let owned = unsafe { std::slice::from_raw_parts(sql_ptr, sql_len) }.to_vec();
+    let Ok(sql) = String::from_utf8(owned) else {
         return ERR_INVALID_ARG;
     };
-    let res = exec_sql(conn_slot, sql);
+    let res = exec_sql(conn_slot, &sql);
     refresh_snapshot();
     if res.is_ok() {
         0
@@ -126,8 +132,8 @@ pub extern "C" fn anatomist_truncate_wal(new_len: u32) -> i32 {
 }
 
 #[no_mangle]
-pub extern "C" fn anatomist_simulate_power_cut(drop_unsynced_tail_frames: u32) -> i32 {
-    let res = simulate_power_cut(drop_unsynced_tail_frames);
+pub extern "C" fn anatomist_simulate_power_cut(drop_tail_frames: u32) -> i32 {
+    let res = simulate_power_cut(drop_tail_frames);
     refresh_snapshot();
     if res.is_ok() {
         0
@@ -136,6 +142,8 @@ pub extern "C" fn anatomist_simulate_power_cut(drop_unsynced_tail_frames: u32) -
     }
 }
 
+/// Returns pointer to the latest UTF-8 snapshot JSON.
+/// Invalidated by any subsequent export call or WASM `memory.grow`.
 #[no_mangle]
 pub extern "C" fn anatomist_snapshot_json_ptr() -> *const u8 {
     SNAPSHOT_BUF.with(|buf| {
@@ -158,7 +166,7 @@ pub extern "C" fn anatomist_arena_len(file: u8) -> u32 {
     let Some(f) = ArenaFile::from_u8(file) else {
         return 0;
     };
-    read_arena(f).len() as u32
+    arena_len(f)
 }
 
 /// # Safety
@@ -176,16 +184,13 @@ pub unsafe extern "C" fn anatomist_arena_read(
     if len == 0 {
         return 0;
     }
-    if dst_ptr.is_null() {
+    if dst_ptr.is_null() || (len as usize) > MAX_ALLOC_BYTES {
         return ERR_INVALID_ARG;
     }
-    let data = read_arena(f);
-    let Some(end) = (offset as usize).checked_add(len as usize) else {
-        return ERR_INVALID_ARG;
-    };
-    let Some(slice) = data.get(offset as usize..end) else {
-        return ERR_INVALID_ARG;
-    };
-    unsafe { std::ptr::copy_nonoverlapping(slice.as_ptr(), dst_ptr, len as usize) };
-    0
+    let dst = unsafe { std::slice::from_raw_parts_mut(dst_ptr, len as usize) };
+    if arena_read_into(f, offset, dst).is_ok() {
+        0
+    } else {
+        ERR_INVALID_ARG
+    }
 }

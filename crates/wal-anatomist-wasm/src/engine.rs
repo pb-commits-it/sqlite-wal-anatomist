@@ -2,13 +2,13 @@
 
 #![allow(unsafe_code)]
 
-use crate::btree::{decode_btree_page, decode_db_header, BTreePageDecoded, DbHeader};
+use crate::btree::{decode_btree_page_in_image, decode_db_header, BTreePageDecoded, DbHeader};
 use crate::shm::{decode_shm, ShmDecoded};
 use crate::wal::{decode_wal, WalFileDecoded};
 use crate::ArenaFile;
 use serde::{Deserialize, Serialize};
-use std::cell::RefCell;
 use std::ffi::CStr;
+use std::sync::Mutex;
 
 const SQLITE_OK: i32 = 0;
 const SQLITE_BUSY: i32 = 5;
@@ -67,7 +67,9 @@ impl CheckpointMode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct QueryResult {
     pub columns: Vec<String>,
-    pub rows: Vec<Vec<String>>,
+    pub rows: Vec<Vec<Option<String>>>,
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,9 +116,7 @@ pub struct EngineSnapshot {
     pub last_error: Option<String>,
 }
 
-thread_local! {
-    static LAST_CKPT: RefCell<Option<CheckpointResult>> = const { RefCell::new(None) };
-}
+static LAST_CKPT: Mutex<Option<CheckpointResult>> = Mutex::new(None);
 
 fn c_last_error() -> String {
     let mut len = 0usize;
@@ -128,18 +128,18 @@ fn c_last_error() -> String {
     String::from_utf8_lossy(slice).into_owned()
 }
 
-fn c_last_query() -> QueryResult {
+fn c_last_query() -> Result<QueryResult, String> {
     let mut len = 0usize;
     let ptr = unsafe { anatomist_c_last_query_json(&mut len) };
     if ptr.is_null() || len == 0 {
-        return QueryResult::default();
+        return Ok(QueryResult::default());
     }
     let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
-    serde_json::from_slice(slice).unwrap_or_default()
+    serde_json::from_slice(slice).map_err(|e| format!("failed to parse query result JSON: {e}"))
 }
 
 pub fn init_engine(page_size: u32) -> Result<(), String> {
-    LAST_CKPT.with(|c| *c.borrow_mut() = None);
+    *LAST_CKPT.lock().unwrap_or_else(|e| e.into_inner()) = None;
     let rc = unsafe { anatomist_c_init(page_size) };
     if rc == SQLITE_OK {
         Ok(())
@@ -154,7 +154,7 @@ pub fn exec_sql(conn_slot: u8, sql: &str) -> Result<QueryResult, String> {
     }
     let rc = unsafe { anatomist_c_exec_sql(conn_slot, sql.as_ptr(), sql.len()) };
     if rc == SQLITE_OK {
-        Ok(c_last_query())
+        c_last_query()
     } else {
         Err(format!("SQL error ({rc}): {}", c_last_error()))
     }
@@ -174,7 +174,7 @@ pub fn checkpoint(mode: CheckpointMode) -> Result<CheckpointResult, String> {
         log_frames,
         checkpointed_frames: ckpt_frames,
     };
-    LAST_CKPT.with(|c| *c.borrow_mut() = Some(res.clone()));
+    *LAST_CKPT.lock().unwrap_or_else(|e| e.into_inner()) = Some(res.clone());
     Ok(res)
 }
 
@@ -205,14 +205,30 @@ pub fn simulate_power_cut(drop_unsynced_tail_frames: u32) -> Result<(), String> 
     }
 }
 
+pub fn arena_len(file: ArenaFile) -> u32 {
+    unsafe { anatomist_c_arena_len(file as u8) }
+}
+
+pub fn arena_read_into(file: ArenaFile, offset: u32, dst: &mut [u8]) -> Result<(), String> {
+    if dst.is_empty() {
+        return Ok(());
+    }
+    let len = u32::try_from(dst.len()).map_err(|_| "read length exceeds u32".to_string())?;
+    let rc = unsafe { anatomist_c_arena_read(file as u8, offset, dst.as_mut_ptr(), len) };
+    if rc == SQLITE_OK {
+        Ok(())
+    } else {
+        Err(format!("arena_read failed ({rc})"))
+    }
+}
+
 pub fn read_arena(file: ArenaFile) -> Vec<u8> {
-    let len = unsafe { anatomist_c_arena_len(file as u8) };
+    let len = arena_len(file);
     if len == 0 {
         return Vec::new();
     }
     let mut buf = vec![0u8; len as usize];
-    let rc = unsafe { anatomist_c_arena_read(file as u8, 0, buf.as_mut_ptr(), len) };
-    if rc != SQLITE_OK {
+    if arena_read_into(file, 0, &mut buf).is_err() {
         return Vec::new();
     }
     buf
@@ -228,7 +244,12 @@ pub fn snapshot() -> Result<EngineSnapshot, String> {
     if let Some(ref hdr) = db_header {
         let total_pages = (main_bytes.len() / hdr.page_size as usize).min(16);
         for pg in 1..=total_pages {
-            if let Ok(decoded) = decode_btree_page(&main_bytes, pg as u32, hdr.page_size) {
+            if let Ok(decoded) = decode_btree_page_in_image(
+                &main_bytes,
+                pg as u32,
+                hdr.page_size,
+                hdr.reserved_space,
+            ) {
                 btree_pages.push(decoded);
             }
         }
@@ -286,8 +307,8 @@ pub fn snapshot() -> Result<EngineSnapshot, String> {
             excl_holder: excl,
         },
         vfs_events,
-        last_query: c_last_query(),
-        last_checkpoint: LAST_CKPT.with(|c| c.borrow().clone()),
+        last_query: c_last_query()?,
+        last_checkpoint: LAST_CKPT.lock().unwrap_or_else(|e| e.into_inner()).clone(),
         last_error: if err_str.is_empty() {
             None
         } else {

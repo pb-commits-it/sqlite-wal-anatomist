@@ -1,6 +1,2 @@
-# Upstream SQLite 3.49.2 public-domain amalgamation manifest
-# Source: https://www.sqlite.org/2025/sqlite-amalgamation-3490200.zip
-# Archive SHA-256:  921fc725517a694df7df38a2a3dfede6684024b5788d9de464187c612afb5918
-# Archive SHA3-256: fad307cde789046256b4960734d7fec6b31db7f5dc8525474484885faf82866c
 a891421dc9eb944bfa696458fa55e2676d6187378632563126b0d98c34c7ad07  sqlite3.c
 2198c66d4c59ae86421590c27fd53309ec14a595ae31c0c7143247444018a0bd  sqlite3.h

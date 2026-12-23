@@ -76,6 +76,15 @@ typedef struct AnatomistArena {
 } AnatomistArena;
 
 extern AnatomistArena g_arena;
+extern sqlite3 *g_conns[ANATOMIST_MAX_CONNS];
+extern int g_internal_setup;
+
+/* Shared runtime helpers */
+void anatomist_set_error(const char *msg);
+int  anatomist_open_conn(uint8_t slot);
+int  anatomist_authorizer(void *ctx, int action, const char *arg1,
+                          const char *arg2, const char *db, const char *trigger);
+void anatomist_query_reset(void);
 
 /* Arena helpers (csrc/anatomist_arena.c) */
 void anatomist_arena_reset(uint32_t page_size);

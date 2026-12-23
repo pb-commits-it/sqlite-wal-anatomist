@@ -46,16 +46,32 @@ fn main() {
         "anatomist_vfs.h",
         "anatomist_arena.c",
         "anatomist_vfs.c",
+        "anatomist_query.c",
         "anatomist_runtime.c",
     ] {
         println!("cargo:rerun-if-changed={}", csrc.join(f).display());
     }
     println!(
         "cargo:rerun-if-changed={}",
+        sqlite_dir.join("sqlite3.c").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        sqlite_dir.join("sqlite3.h").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
         csrc.join("SQLITE_SHA256.txt").display()
     );
     println!("cargo:rerun-if-env-changed=ANATOMIST_WASI_SDK");
     println!("cargo:rerun-if-env-changed=ANATOMIST_SQLITE_DIR");
+
+    let mut sha_cmd = Command::new("sha256sum");
+    sha_cmd
+        .current_dir(&sqlite_dir)
+        .args(["--strict", "-c"])
+        .arg(csrc.join("SQLITE_SHA256.txt"));
+    run_cmd(&mut sha_cmd, "verify SQLite SHA-256 manifest");
 
     let (cc, ar, extra_flags): (PathBuf, PathBuf, Vec<String>) = if target_arch == "wasm32" {
         let sdk = env::var("ANATOMIST_WASI_SDK")
@@ -90,6 +106,7 @@ fn main() {
         (sqlite_dir.join("sqlite3.c"), "sqlite3.o", false),
         (csrc.join("anatomist_arena.c"), "anatomist_arena.o", true),
         (csrc.join("anatomist_vfs.c"), "anatomist_vfs.o", true),
+        (csrc.join("anatomist_query.c"), "anatomist_query.o", true),
         (
             csrc.join("anatomist_runtime.c"),
             "anatomist_runtime.o",

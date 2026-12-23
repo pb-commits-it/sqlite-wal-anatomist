@@ -62,6 +62,8 @@ pub struct DecodedCell {
     pub rowid: Option<i64>,
     pub left_child_page: Option<u32>,
     pub payload_size: Option<u64>,
+    pub local_payload_size: Option<usize>,
+    pub overflow_page: Option<u32>,
     pub preview: String,
 }
 
@@ -161,27 +163,56 @@ pub fn decode_db_header(buf: &[u8]) -> Result<DbHeader, DecodeError> {
     })
 }
 
+/// Compute exact local payload size and overflow flag per SQLite B-tree specification.
+fn compute_local_payload(kind: BTreePageKind, payload_size: u64, usable: usize) -> (usize, bool) {
+    let u = usable as u64;
+    let x = match kind {
+        BTreePageKind::TableLeaf => u.saturating_sub(35),
+        BTreePageKind::IndexLeaf | BTreePageKind::IndexInterior => {
+            ((u.saturating_sub(12)).saturating_mul(64) / 255).saturating_sub(23)
+        }
+        BTreePageKind::TableInterior => return (0, false),
+    };
+    if payload_size <= x {
+        return (payload_size as usize, false);
+    }
+    let m = ((u.saturating_sub(12)).saturating_mul(32) / 255).saturating_sub(23);
+    let denom = u.saturating_sub(4).max(1);
+    let k = m + ((payload_size - m) % denom);
+    let local = if k <= x { k } else { m };
+    (local as usize, true)
+}
+
 fn decode_cell(
     kind: BTreePageKind,
     idx: usize,
     cell_off: usize,
     slice: &[u8],
+    usable: usize,
 ) -> Option<DecodedCell> {
     match kind {
         BTreePageKind::TableLeaf => {
             let (plen, n1) = decode_varint(slice).ok()?;
             let (rowid_u, n2) = decode_varint(&slice[n1..]).ok()?;
-            let local_len = usize::try_from(plen)
-                .unwrap_or(slice.len())
-                .min(slice.len().saturating_sub(n1 + n2));
+            let (calc_local, has_overflow) = compute_local_payload(kind, plen, usable);
+            let avail = slice.len().saturating_sub(n1 + n2);
+            let local_len = calc_local.min(avail);
+            let overflow_page = if has_overflow {
+                read_u32_be(slice, n1 + n2 + local_len).ok()
+            } else {
+                None
+            };
+            let ov_bytes = if overflow_page.is_some() { 4 } else { 0 };
             let preview = summarize_record(&slice[n1 + n2..n1 + n2 + local_len]);
             Some(DecodedCell {
                 cell_index: idx,
                 offset: cell_off,
-                byte_len: n1 + n2 + local_len,
+                byte_len: n1 + n2 + local_len + ov_bytes,
                 rowid: Some(rowid_u as i64),
                 left_child_page: None,
                 payload_size: Some(plen),
+                local_payload_size: Some(local_len),
+                overflow_page,
                 preview,
             })
         }
@@ -195,6 +226,8 @@ fn decode_cell(
                 rowid: Some(key as i64),
                 left_child_page: Some(left),
                 payload_size: None,
+                local_payload_size: None,
+                overflow_page: None,
                 preview: format!("left_child={left}, key={}", key as i64),
             })
         }
@@ -210,49 +243,77 @@ fn decode_cell(
                 None
             };
             let (plen, n1) = decode_varint(slice.get(prefix..)?).ok()?;
-            let local_len = usize::try_from(plen)
-                .unwrap_or(slice.len())
-                .min(slice.len().saturating_sub(prefix + n1));
+            let (calc_local, has_overflow) = compute_local_payload(kind, plen, usable);
+            let avail = slice.len().saturating_sub(prefix + n1);
+            let local_len = calc_local.min(avail);
+            let overflow_page = if has_overflow {
+                read_u32_be(slice, prefix + n1 + local_len).ok()
+            } else {
+                None
+            };
+            let ov_bytes = if overflow_page.is_some() { 4 } else { 0 };
             let preview = summarize_record(&slice[prefix + n1..prefix + n1 + local_len]);
             Some(DecodedCell {
                 cell_index: idx,
                 offset: cell_off,
-                byte_len: prefix + n1 + local_len,
+                byte_len: prefix + n1 + local_len + ov_bytes,
                 rowid: None,
                 left_child_page: left,
                 payload_size: Some(plen),
+                local_payload_size: Some(local_len),
+                overflow_page,
                 preview,
             })
         }
     }
 }
 
-/// Decode a single SQLite B-tree page from either a full DB image or a single page slice.
+/// Decode a single SQLite B-tree page from a full main DB image (`reserved_space = 0`).
 pub fn decode_btree_page(
     data: &[u8],
     page_no: u32,
     page_size_u32: u32,
 ) -> Result<BTreePageDecoded, DecodeError> {
+    decode_btree_page_in_image(data, page_no, page_size_u32, 0)
+}
+
+/// Decode a single SQLite B-tree page from a full main DB image using exact `reserved_space`.
+pub fn decode_btree_page_in_image(
+    data: &[u8],
+    page_no: u32,
+    page_size_u32: u32,
+    reserved_space: u8,
+) -> Result<BTreePageDecoded, DecodeError> {
     if page_no == 0 {
         return Err(DecodeError::InvalidPageNumber(0));
     }
     let page_size = validate_page_size(page_size_u32)?;
-    let page: &[u8] = if data.len() == page_size {
-        data
-    } else {
-        let start = (page_no as usize - 1)
-            .checked_mul(page_size)
-            .ok_or(DecodeError::InvalidPageNumber(page_no))?;
-        let end = start
-            .checked_add(page_size)
-            .ok_or(DecodeError::InvalidPageNumber(page_no))?;
-        data.get(start..end).ok_or(DecodeError::Truncated {
-            expected: end,
-            actual: data.len(),
-        })?
-    };
+    let start = (page_no as usize - 1)
+        .checked_mul(page_size)
+        .ok_or(DecodeError::InvalidPageNumber(page_no))?;
+    let end = start
+        .checked_add(page_size)
+        .ok_or(DecodeError::InvalidPageNumber(page_no))?;
+    let page = data.get(start..end).ok_or(DecodeError::Truncated {
+        expected: end,
+        actual: data.len(),
+    })?;
+    decode_btree_page_slice(page, page_no, page_no == 1, reserved_space)
+}
 
-    let header_offset = if page_no == 1 { DB_HEADER_LEN } else { 0 };
+/// Decode a standalone B-tree page buffer (e.g., extracted from a WAL frame payload).
+pub fn decode_btree_page_slice(
+    page: &[u8],
+    page_no: u32,
+    is_page_1: bool,
+    reserved_space: u8,
+) -> Result<BTreePageDecoded, DecodeError> {
+    if page_no == 0 {
+        return Err(DecodeError::InvalidPageNumber(0));
+    }
+    let page_size = validate_page_size(page.len() as u32)?;
+    let usable = page_size.saturating_sub(usize::from(reserved_space));
+    let header_offset = if is_page_1 { DB_HEADER_LEN } else { 0 };
     let kind =
         BTreePageKind::from_byte(*page.get(header_offset).ok_or(DecodeError::Truncated {
             expected: header_offset + 1,
@@ -276,6 +337,7 @@ pub fn decode_btree_page(
     };
 
     let capped = usize::from(cell_count).min(MAX_CELLS_DECODED);
+    let ptr_array_end = ptr_array_start.saturating_add(capped * 2);
     let mut warnings = Vec::new();
     let mut cells = Vec::new();
     let mut spans = vec![
@@ -287,7 +349,7 @@ pub fn decode_btree_page(
         ),
         ByteSpan::new(
             ptr_array_start,
-            (ptr_array_start + capped * 2).min(page.len()),
+            ptr_array_end.min(page.len()),
             "btree.cell_ptrs",
             format!("{cell_count} cell pointers"),
         ),
@@ -299,14 +361,14 @@ pub fn decode_btree_page(
             break;
         };
         let cell_off = usize::from(cell_off_u16);
-        if cell_off < ptr_array_start || cell_off >= page.len() {
+        if cell_off < ptr_array_end || cell_off < cell_content_start || cell_off >= usable {
             warnings.push(format!("cell {idx} offset {cell_off} out of bounds"));
             continue;
         }
-        if let Some(parsed) = decode_cell(kind, idx, cell_off, &page[cell_off..]) {
+        if let Some(parsed) = decode_cell(kind, idx, cell_off, &page[cell_off..usable], usable) {
             spans.push(ByteSpan::new(
                 parsed.offset,
-                (parsed.offset + parsed.byte_len).min(page.len()),
+                (parsed.offset + parsed.byte_len).min(usable),
                 format!("btree.cell_{idx}"),
                 format!("Cell #{idx}"),
             ));

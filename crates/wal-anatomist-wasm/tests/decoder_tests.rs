@@ -1,5 +1,5 @@
 use wal_anatomist_wasm::btree::{
-    decode_btree_page, decode_db_header, decode_varint, BTreePageKind,
+    decode_btree_page, decode_btree_page_slice, decode_db_header, decode_varint, BTreePageKind,
 };
 use wal_anatomist_wasm::shm::{decode_shm, READMARK_NOT_USED};
 use wal_anatomist_wasm::wal::{
@@ -154,8 +154,25 @@ fn handles_sqlite_varint_edges_and_rejects_malformed_inputs_without_panic() {
     let mut bad_page = vec![0u8; 4096];
     bad_page[0] = 0x0d;
     bad_page[3..5].copy_from_slice(&1u16.to_be_bytes());
+    bad_page[5..7].copy_from_slice(&4000u16.to_be_bytes());
     bad_page[8..10].copy_from_slice(&4095u16.to_be_bytes());
-    let decoded = decode_btree_page(&bad_page, 2, 4096).expect("malformed cell yields warning");
+    let decoded =
+        decode_btree_page_slice(&bad_page, 2, false, 0).expect("malformed cell yields warning");
     assert_eq!(decoded.cells.len(), 0);
     assert!(!decoded.warnings.is_empty());
+
+    // Regression: WAL frame with page_no == 0 must be rejected as ZeroPage.
+    let mut zero_pg_wal = SAMPLE_WAL.to_vec();
+    zero_pg_wal[32..36].copy_from_slice(&0u32.to_be_bytes());
+    let zwal = decode_wal(&zero_pg_wal).expect("decode zero-page WAL");
+    assert_eq!(zwal.frames[0].status, FrameStatus::ZeroPage);
+    assert_eq!(zwal.first_invalid_frame, Some(1));
+    assert_eq!(zwal.last_valid_commit_frame, None);
+
+    // Regression: WAL format_version != 3007000 sets format_valid=false.
+    let mut bad_fmt_wal = SAMPLE_WAL.to_vec();
+    bad_fmt_wal[4..8].copy_from_slice(&9999u32.to_be_bytes());
+    let fwal = decode_wal(&bad_fmt_wal).expect("decode bad format WAL");
+    assert!(!fwal.header.format_valid);
+    assert_eq!(fwal.first_invalid_frame, Some(0));
 }

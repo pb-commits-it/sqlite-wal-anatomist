@@ -6,9 +6,7 @@ cd "${ROOT}"
 
 export PATH="${ROOT}/.toolchain/bin:${HOME}/.cargo/bin:${PATH}"
 
-if [ ! -x "${ROOT}/.toolchain/wasi-sdk/bin/clang" ] || [ ! -x "${ROOT}/.toolchain/binaryen/bin/wasm-opt" ]; then
-  "${ROOT}/scripts/install_toolchain.sh" wasm
-fi
+"${ROOT}/scripts/install_toolchain.sh" wasm
 
 CARGO_TC=""
 if command -v rustup >/dev/null 2>&1 && rustup toolchain list | grep -q '^1\.85\.0'; then
@@ -16,7 +14,7 @@ if command -v rustup >/dev/null 2>&1 && rustup toolchain list | grep -q '^1\.85\
 fi
 
 export ANATOMIST_WASI_SDK="${ROOT}/.toolchain/wasi-sdk"
-export RUSTFLAGS="-C link-arg=--no-entry"
+export RUSTFLAGS="-C link-arg=--no-entry -C link-arg=--max-memory=67108864"
 
 echo "==> Building wal-anatomist-wasm for wasm32-wasip1 (${CARGO_TC:-default})"
 cargo ${CARGO_TC} build \

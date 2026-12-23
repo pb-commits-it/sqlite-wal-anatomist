@@ -19,6 +19,7 @@ pub struct WalHeader {
     pub magic: u32,
     pub big_endian_checksum: bool,
     pub format_version: u32,
+    pub format_valid: bool,
     pub page_size: u32,
     pub checkpoint_seq: u32,
     pub salt_1: u32,
@@ -32,6 +33,7 @@ pub struct WalHeader {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FrameStatus {
     Valid,
+    ZeroPage,
     SaltMismatch,
     ChecksumMismatch,
     AfterBreak,
@@ -57,6 +59,7 @@ pub struct WalFileDecoded {
     pub file_len: usize,
     pub header: WalHeader,
     pub frames: Vec<WalFrame>,
+    pub frames_truncated: bool,
     pub trailing_bytes: usize,
     pub first_invalid_frame: Option<u32>,
     pub last_valid_commit_frame: Option<u32>,
@@ -100,6 +103,7 @@ pub fn decode_wal(buf: &[u8]) -> Result<WalFileDecoded, DecodeError> {
         }
     };
     let format_version = read_u32_be(buf, 4)?;
+    let format_valid = format_version == 3_007_000;
     let page_size_u32 = read_u32_be(buf, 8)?;
     let page_size = validate_page_size(page_size_u32)?;
     let checkpoint_seq = read_u32_be(buf, 12)?;
@@ -113,6 +117,7 @@ pub fn decode_wal(buf: &[u8]) -> Result<WalFileDecoded, DecodeError> {
         magic,
         big_endian_checksum,
         format_version,
+        format_valid,
         page_size: page_size_u32,
         checkpoint_seq,
         salt_1,
@@ -133,12 +138,14 @@ pub fn decode_wal(buf: &[u8]) -> Result<WalFileDecoded, DecodeError> {
 
     let frame_stride = WAL_FRAME_HEADER_LEN + page_size;
     let body = &buf[WAL_HEADER_LEN..];
-    let frame_count = (body.len() / frame_stride).min(MAX_DECODED_FRAMES);
-    let trailing_bytes = body.len().saturating_sub(frame_count * frame_stride);
+    let total_frames = body.len() / frame_stride;
+    let frames_truncated = total_frames > MAX_DECODED_FRAMES;
+    let frame_count = total_frames.min(MAX_DECODED_FRAMES);
+    let trailing_bytes = body.len() % frame_stride;
 
     let mut frames = Vec::with_capacity(frame_count);
     let mut running_cksum = expected_hdr;
-    let mut broken = !hdr_valid;
+    let mut broken = !(hdr_valid && format_valid);
     let mut first_invalid_frame = if broken { Some(0) } else { None };
     let mut last_valid_commit_frame = None;
     let mut recovered_db_pages = None;
@@ -163,6 +170,10 @@ pub fn decode_wal(buf: &[u8]) -> Result<WalFileDecoded, DecodeError> {
 
         let status = if broken {
             FrameStatus::AfterBreak
+        } else if page_no == 0 {
+            broken = true;
+            first_invalid_frame = Some(frame_idx);
+            FrameStatus::ZeroPage
         } else if !salt_ok {
             broken = true;
             first_invalid_frame = Some(frame_idx);
@@ -232,6 +243,7 @@ pub fn decode_wal(buf: &[u8]) -> Result<WalFileDecoded, DecodeError> {
         file_len: buf.len(),
         header,
         frames,
+        frames_truncated,
         trailing_bytes,
         first_invalid_frame,
         last_valid_commit_frame,
