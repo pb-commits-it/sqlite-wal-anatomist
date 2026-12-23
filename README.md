@@ -41,8 +41,8 @@ Recorded on Linux x86_64 (`AMD Ryzen 7 9700X 8-Core Processor`, 16 threads, Node
 | Standalone `.wasm` (`dist/wal_anatomist.wasm`, `wasm-opt -Oz`) | **716,432 B (699.6 KiB)** | `< 1.1 MB` budget applies here (`820,618 B` before `wasm-opt`) |
 | Embedded JS WASM module (`web/dist/wal-wasm.js`, uncompressed base64) | **955,377 B (933.0 KiB)** | Base64 expansion (~1.33x) to keep CSP `connect-src 'none'` |
 | Embedded JS WASM module transfer (gzip -9 / brotli -11) | **413.3 KiB gzip / 348.0 KiB brotli** | `423,244 B` gzip · `356,359 B` brotli |
-| Application JS (`web/dist/app.js`) | **30,786 B (30.1 KiB)** | `10,234 B` gzipped (`10.0 KiB`) |
-| Stylesheet (`web/dist/styles.css`) + HTML (`web/dist/index.html`) | **16,931 B + 13,243 B** | Local offline `.woff2` fonts: `168 KiB` across 8 weights |
+| Application JS (`web/dist/app.js`) | **32,220 B (31.5 KiB)** | `10,707 B` gzipped (`10.5 KiB`) |
+| Stylesheet (`web/dist/styles.css`) + HTML (`web/dist/index.html`) | **16,963 B + 13,317 B** | Local offline `.woff2` fonts: `168 KiB` across 8 weights |
 
 ### Runtime CPU Latency & Verification Gates
 
@@ -61,18 +61,20 @@ Recorded on Linux x86_64 (`AMD Ryzen 7 9700X 8-Core Processor`, 16 threads, Node
 
 - **Engine isolation:** `SQLITE_DBCONFIG_DEFENSIVE=1`, `SQLITE_DBCONFIG_TRUSTED_SCHEMA=0`, `SQLITE_MAX_ATTACHED=0`, and a `sqlite3_set_authorizer` allowlist block `ATTACH`, `DETACH`, and mutating engine pragmas (`journal_mode`, `locking_mode`, `writable_schema`, `wal_autocheckpoint`, `cache_size`).
 - **Memory & CPU DoS caps:** `SQLITE_DEFAULT_MEMSTATUS=1` with `sqlite3_soft_heap_limit64(16 MiB)` and `sqlite3_hard_heap_limit64(32 MiB)`, `64 MiB` WASM linear-memory ceiling (`--max-memory=67108864` in `.cargo/config.toml`), `500,000`-step `sqlite3_progress_handler` budget for runaway recursive CTEs, `4 MiB` main/WAL arena caps, `64 KiB` SQL length cap, and UTF-8/BLOB-safe JSON serialization with explicit truncation.
-- **Supply chain:** All external downloads (`sqlite-amalgamation-3490200.zip`, `wasi-sdk-25.0`, `binaryen version_123`, `gitleaks v8.30.1`, `cargo-audit v0.23.0`) are SHA-256 verified before use (`scripts/install_toolchain.sh`, `crates/wal-anatomist-wasm/build.rs`), and `.github/workflows/ci.yml` uses least-privilege `contents: read` with 40-hex commit-SHA-pinned actions.
+- **Supply chain:** All external downloads (`sqlite-amalgamation-3490200.zip`, `wasi-sdk-25.0`, `binaryen version_123`, `gitleaks v8.30.1`, `cargo-audit v0.23.0`) are SHA-256 verified before use (`scripts/install_toolchain.sh`, `crates/wal-anatomist-wasm/build.rs`), and `./scripts/security.sh` runs secret and dependency audits locally.
 
-## Reproducing Locally
+## Verification
 
 Requirements: Rust `1.85.0` (`wasm32-wasip1`, `rustfmt`, `clippy`), Node `22+`, Python 3, `curl`, `sha256sum`, and Google Chrome/Chromium.
 
 ```bash
-# Full verification: SQLite SHA-256 check, rustfmt, clippy, native Rust tests,
-# <1.1 MB WASM build, headless WASM tests, web build, Chrome DOM/inspector/12-state CDP + axe,
-# gitleaks, cargo-audit, and npm audit
-./scripts/verify.sh
+./scripts/verify.sh && ./scripts/security.sh
+```
 
+- `./scripts/verify.sh` verifies the pinned SQLite `3.49.2` amalgamation SHA-256, runs `cargo fmt --check`, `cargo clippy -D warnings`, native Rust workspace tests, builds the `<1.1 MB` WASM bundle and offline web bundle, and runs headless WASM tests, Chrome DOM + Hex Loupe/frame-selector inspector tests, and the 12-state CDP + `axe-core` + SVG headroom suite.
+- `./scripts/security.sh` installs SHA-256-pinned scanners and runs `gitleaks dir`, `gitleaks git`, `cargo-audit`, and `npm audit --audit-level=high` on `web/`.
+
+```bash
 # Reproduce CPU latency benchmarks
 node tools/bench_wasm.mjs dist/wal_anatomist.wasm
 

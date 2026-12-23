@@ -10,6 +10,7 @@ export interface ControllerCtx {
   getState: () => ScenarioRunState;
   setState: (s: ScenarioRunState) => void;
   setSelectedFrame: (idx: number) => void;
+  focusWalFrame: (idx: number) => void;
   setScrubIndex: (idx: number) => void;
   setLastDiff: (d: CheckpointDiffEntry | null) => void;
   resetToScenario: (id: ScenarioId) => void;
@@ -59,7 +60,14 @@ export function bindControls(ctx: ControllerCtx): void {
     hex.stagedWalOffset = null;
     hex.note = "Power cut completed — prior byte undo history cleared.";
     ctx.setState(next);
-    ctx.setSelectedFrame(next.snapshot.wal?.first_invalid_frame ?? next.snapshot.wal?.last_valid_commit_frame ?? 1);
+    const targetFrameIdx =
+      next.snapshot.wal?.first_invalid_frame ?? next.snapshot.wal?.last_valid_commit_frame ?? 1;
+    const targetFrame = next.snapshot.wal?.frames.find((x) => x.index === targetFrameIdx);
+    if (hex.arena === ArenaFile.Wal) {
+      hex.windowStart = targetFrame ? targetFrame.file_offset : 0;
+      hex.activeSpanField = targetFrame ? `f${targetFrame.index}.cksum` : "wal.magic";
+    }
+    ctx.setSelectedFrame(targetFrame ? targetFrame.index : 1);
     ctx.setScrubIndex(Math.max(0, next.snapshot.vfs_events.length - 1));
     ctx.renderAll();
   });
@@ -89,6 +97,14 @@ export function bindControls(ctx: ControllerCtx): void {
     ctx.renderAll();
   });
 
+  const flipFrameSelect = document.getElementById("flip-frame-select") as HTMLSelectElement | null;
+  flipFrameSelect?.addEventListener("change", () => {
+    const fIdx = Number(flipFrameSelect.value);
+    if (Number.isInteger(fIdx) && fIdx >= 1) {
+      ctx.focusWalFrame(fIdx);
+    }
+  });
+
   document.getElementById("btn-flip-frame")?.addEventListener("click", () => {
     const sel = document.getElementById("flip-frame-select") as HTMLSelectElement | null;
     const fIdx = Number(sel?.value || 1);
@@ -99,7 +115,7 @@ export function bindControls(ctx: ControllerCtx): void {
     if (cur.length === 1 && engine.corruptByte(ArenaFile.Wal, off, cur[0] ^ 0x01) === 0) {
       hex.undoStack.push({ file: ArenaFile.Wal, offset: off, prevVal: cur[0], nextVal: cur[0] ^ 0x01 });
       hex.arena = ArenaFile.Wal;
-      hex.windowStart = Math.floor(off / 128) * 128;
+      hex.windowStart = f.file_offset;
       hex.activeSpanField = `f${fIdx}.payload`;
       hex.note = `Flipped 1 bit in Frame ${fIdx} (+0x${off.toString(16)})`;
       ctx.setState({ ...ctx.getState(), banner: `Flipped 1 bit in Frame ${fIdx} · ChecksumMismatch live`, bannerAlert: true, snapshot: engine.snapshot() });

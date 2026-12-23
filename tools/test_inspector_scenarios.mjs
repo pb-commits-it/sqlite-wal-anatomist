@@ -25,6 +25,71 @@ try {
     poll();
   })`);
 
+  // 0. Bi-directional sync: Hex Loupe window, #flip-frame-select, and hero WAL frame strip must always agree
+  const syncCheck = await evalJson(`(() => {
+    const sel = document.getElementById("flip-frame-select");
+    const win = document.getElementById("hex-window-label");
+    const readSync = () => ({
+      winLabel: win ? win.textContent.trim() : "",
+      selectVal: sel ? sel.value : "",
+      selectText: sel && sel.selectedOptions[0] ? sel.selectedOptions[0].textContent.trim() : "",
+      heroSelected: document.querySelector("[data-wal-frame].selected")?.dataset?.walFrame || "",
+      walArenaActive: document.getElementById("hex-arena-wal")?.getAttribute("aria-pressed") === "true",
+    });
+
+    const onLoad = readSync();
+
+    // Selecting Frame 2 from dropdown moves the Hex Loupe and updates hero strip
+    sel.value = "2";
+    sel.dispatchEvent(new Event("change"));
+    const afterSelectF2 = readSync();
+
+    // Clicking Frame 3 cell in hero WAL strip updates dropdown and moves Hex Loupe
+    document.querySelector("[data-wal-frame='3']").click();
+    const afterClickF3 = readSync();
+
+    // Clicking a decoded span in Frame 5 updates dropdown and hero strip
+    document.querySelector("[data-span-field='f5.cksum']").click();
+    const afterSpanF5 = readSync();
+
+    // Selecting Frame 1 while viewing main.db switches back to -wal and focuses Frame 1
+    document.getElementById("hex-arena-main").click();
+    sel.value = "1";
+    sel.dispatchEvent(new Event("change"));
+    const afterMainToF1 = readSync();
+
+    // Reset restores Frame 4 agreement
+    document.getElementById("btn-reset-scenario").click();
+    const afterReset = readSync();
+
+    return { onLoad, afterSelectF2, afterClickF3, afterSpanF5, afterMainToF1, afterReset };
+  })()`);
+  assert.match(syncCheck.onLoad.winLabel, /^0x3068\.\.0x30e8\b/, `Initial Hex Loupe window should focus Frame 4: ${syncCheck.onLoad.winLabel}`);
+  assert.equal(syncCheck.onLoad.selectVal, "4", `Initial #flip-frame-select must agree with Frame 4 window (got ${syncCheck.onLoad.selectVal}: ${syncCheck.onLoad.selectText})`);
+  assert.match(syncCheck.onLoad.selectText, /^Frame 4\b/);
+  assert.equal(syncCheck.onLoad.heroSelected, "4");
+
+  assert.match(syncCheck.afterSelectF2.winLabel, /^0x1038\.\.0x10b8\b/, `Selecting Frame 2 must move loupe to 0x1038..0x10b8: ${syncCheck.afterSelectF2.winLabel}`);
+  assert.equal(syncCheck.afterSelectF2.selectVal, "2");
+  assert.equal(syncCheck.afterSelectF2.heroSelected, "2");
+
+  assert.match(syncCheck.afterClickF3.winLabel, /^0x2050\.\.0x20d0\b/, `Clicking Frame 3 cell must move loupe to 0x2050..0x20d0: ${syncCheck.afterClickF3.winLabel}`);
+  assert.equal(syncCheck.afterClickF3.selectVal, "3", `Clicking Frame 3 cell must update #flip-frame-select to 3 (got ${syncCheck.afterClickF3.selectVal})`);
+  assert.equal(syncCheck.afterClickF3.heroSelected, "3");
+
+  assert.match(syncCheck.afterSpanF5.winLabel, /^0x4090\.\.0x4110\b/, `Clicking f5.cksum span must move loupe to Frame 5 checksum (+0x4090): ${syncCheck.afterSpanF5.winLabel}`);
+  assert.equal(syncCheck.afterSpanF5.selectVal, "5");
+  assert.equal(syncCheck.afterSpanF5.heroSelected, "5");
+
+  assert.equal(syncCheck.afterMainToF1.walArenaActive, true, "Selecting a WAL frame from main.db arena must switch to -wal");
+  assert.match(syncCheck.afterMainToF1.winLabel, /^0x0020\.\.0x00a0\b/, `Selecting Frame 1 must move loupe to 0x0020..0x00a0: ${syncCheck.afterMainToF1.winLabel}`);
+  assert.equal(syncCheck.afterMainToF1.selectVal, "1");
+  assert.equal(syncCheck.afterMainToF1.heroSelected, "1");
+
+  assert.match(syncCheck.afterReset.winLabel, /^0x3068\.\.0x30e8\b/);
+  assert.equal(syncCheck.afterReset.selectVal, "4");
+  assert.equal(syncCheck.afterReset.heroSelected, "4");
+
   // 1. Hex Loupe: struct-span highlight + immediate 1-bit XOR + Undo + Main DB read-only guard + reset re-lock
   const hexCheck = await evalJson(`(() => {
     document.getElementById("tab-hex").click();
@@ -101,7 +166,7 @@ try {
   assert.ok(shmCheck.walWhilePinned > 0, `WAL must remain > 0 B while Conn B holds aReadMark[1], got ${shmCheck.walWhilePinned}`);
   assert.equal(shmCheck.walAfterRelease, 0, `WAL must shrink to 0 B once Conn B commits and TRUNCATE runs, got ${shmCheck.walAfterRelease}`);
 
-  console.log(JSON.stringify({ ok: true, hexCheck, btreeCheck, shmCheck }, null, 2));
+  console.log(JSON.stringify({ ok: true, syncCheck, hexCheck, btreeCheck, shmCheck }, null, 2));
 } finally {
   await close();
   server.close();

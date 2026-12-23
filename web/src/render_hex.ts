@@ -43,11 +43,25 @@ function findSpanAt(spans: ByteSpan[], offset: number): ByteSpan | null {
   return best;
 }
 
+export function frameIndexForWalOffset(snap: EngineSnapshot, offset: number): number | null {
+  const wal = snap.wal;
+  if (!wal || wal.frames.length === 0) return null;
+  const frameSize = wal.header.page_size + 24;
+  for (let i = 0; i < wal.frames.length; i++) {
+    const f = wal.frames[i];
+    const nextOff = i + 1 < wal.frames.length ? wal.frames[i + 1].file_offset : f.file_offset + frameSize;
+    if (offset < nextOff) return f.index;
+  }
+  return wal.frames[wal.frames.length - 1].index;
+}
+
 export function renderHexLoupe(
   engine: WalEngine,
   snap: EngineSnapshot,
   hex: HexLoupeState,
-  onMutate: () => void
+  selectedFrame: number | null,
+  onMutate: () => void,
+  onFocusSpan: () => void
 ): void {
   const grid = document.getElementById("hex-grid");
   const spanList = document.getElementById("hex-span-list");
@@ -75,8 +89,11 @@ export function renderHexLoupe(
     undoBtn.textContent = hex.undoStack.length > 0 ? `Undo (${hex.undoStack.length})` : "Undo";
   }
 
+  const totalLen = engine.arenaLen(hex.arena);
+  if (hex.windowStart >= totalLen) hex.windowStart = 0;
+  hex.windowStart = Math.floor(Math.max(0, hex.windowStart) / 8) * 8;
+
   if (frameSel) {
-    const prevVal = frameSel.value;
     frameSel.replaceChildren();
     const frames = snap.wal?.frames ?? [];
     if (frames.length === 0) {
@@ -91,13 +108,17 @@ export function renderHexLoupe(
         opt.textContent = `Frame ${f.index} (pg ${f.page_no})`;
         frameSel.append(opt);
       }
-      if (frames.some((f) => String(f.index) === prevVal)) frameSel.value = prevVal;
+      const activeFrame =
+        hex.arena === ArenaFile.Wal
+          ? frameIndexForWalOffset(snap, hex.windowStart) ?? selectedFrame
+          : selectedFrame;
+      if (activeFrame !== null && frames.some((f) => f.index === activeFrame)) {
+        frameSel.value = String(activeFrame);
+      } else {
+        frameSel.value = String(frames[0].index);
+      }
     }
   }
-
-  const totalLen = engine.arenaLen(hex.arena);
-  if (hex.windowStart >= totalLen) hex.windowStart = 0;
-  hex.windowStart = Math.floor(hex.windowStart / 8) * 8;
 
   const bytes = engine.readArenaSlice(hex.arena, hex.windowStart, WINDOW_BYTES);
   const spans = collectSpans(snap, hex.arena);
@@ -199,7 +220,7 @@ export function renderHexLoupe(
       hex.activeSpanField = s.field;
       hex.windowStart = Math.floor(s.start / 8) * 8;
       hex.note = `Focused ${s.field} (${s.end - s.start} B): ${s.label}`;
-      renderHexLoupe(engine, snap, hex, onMutate);
+      onFocusSpan();
     });
     spanList.append(b);
   }

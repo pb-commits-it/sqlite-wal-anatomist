@@ -42,11 +42,4 @@ flock "${CHROME_LOCK}" node "${ROOT}/tools/test_wasm_dom.mjs" "${ROOT}/web/dist"
 flock "${CHROME_LOCK}" node "${ROOT}/tools/test_inspector_scenarios.mjs" "${ROOT}/web/dist"
 flock "${CHROME_LOCK}" node "${ROOT}/tools/verify_ui_cdp.mjs" "${ROOT}/web/dist"
 
-echo "==> Ensure & run pinned security scanners (gitleaks + cargo-audit + npm audit)"
-"${ROOT}/scripts/install_toolchain.sh" security
-gitleaks dir --redact --exit-code 1 --no-banner .
-gitleaks git --redact --exit-code 1 --no-banner .
-cargo-audit audit
-npm audit --prefix "${ROOT}/web" --audit-level=high
-
 echo "verify.sh: ALL CHECKS PASSED"

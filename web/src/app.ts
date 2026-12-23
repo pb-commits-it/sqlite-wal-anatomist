@@ -2,7 +2,7 @@ import { bindControls } from "./controls";
 import { renderBTreeInspector } from "./render_btree";
 import { renderLiveSpecCard } from "./render_drawers";
 import { renderHeroWalStrip } from "./render_hero";
-import { HexLoupeState, renderHexLoupe } from "./render_hex";
+import { frameIndexForWalOffset, HexLoupeState, renderHexLoupe } from "./render_hex";
 import { CheckpointDiffEntry, renderShmInspector } from "./render_shm";
 import { renderSqlAndScrubber } from "./render_sql";
 import { runScenario, ScenarioRunState } from "./scenarios";
@@ -109,6 +109,13 @@ async function boot(): Promise<void> {
 
   const renderAll = () => {
     const snap = state.snapshot;
+    const totalLen = engine.arenaLen(hex.arena);
+    if (hex.windowStart >= totalLen) hex.windowStart = 0;
+    hex.windowStart = Math.floor(Math.max(0, hex.windowStart) / 8) * 8;
+    if (hex.arena === ArenaFile.Wal) {
+      selectedFrame = frameIndexForWalOffset(snap, hex.windowStart);
+    }
+
     document.body.dataset.wasmReady = "1";
     document.body.dataset.walBytes = String(snap.wal_len);
     document.body.dataset.syscallCount = String(snap.vfs_events.length);
@@ -117,33 +124,30 @@ async function boot(): Promise<void> {
 
     renderHeroWalStrip(snap, state.banner, state.bannerAlert, {
       selectedFrame,
-      onSelectFrame: (idx) => {
-        selectedFrame = idx;
-        const f = snap.wal?.frames.find((x) => x.index === idx);
-        if (f) {
-          hex.arena = ArenaFile.Wal;
-          hex.windowStart = f.file_offset;
-          hex.activeSpanField = `f${idx}.cksum`;
-          hex.note = `Focused Frame ${idx} header + checksum at +0x${f.file_offset.toString(16)}`;
-        }
-        renderAll();
-      },
+      onSelectFrame: (idx) => focusWalFrame(idx),
     });
 
-    renderHexLoupe(engine, snap, hex, () => {
-      const nextSnap = engine.snapshot();
-      const firstBad = nextSnap.wal?.first_invalid_frame;
-      state = {
-        ...state,
-        banner: firstBad
-          ? `Live checksum break at Frame ${firstBad} · Click Simulate Power Cut to run walIndexRecover()`
-          : `Live WAL valid (${nextSnap.wal?.frames.length ?? 0} frames) · mxFrame=${nextSnap.shm?.header_0.mx_frame ?? 0}`,
-        bannerAlert: firstBad !== null && firstBad !== undefined,
-        snapshot: nextSnap,
-      };
-      scrubIndex = Math.max(0, nextSnap.vfs_events.length - 1);
-      renderAll();
-    });
+    renderHexLoupe(
+      engine,
+      snap,
+      hex,
+      selectedFrame,
+      () => {
+        const nextSnap = engine.snapshot();
+        const firstBad = nextSnap.wal?.first_invalid_frame;
+        state = {
+          ...state,
+          banner: firstBad
+            ? `Live checksum break at Frame ${firstBad} · Click Simulate Power Cut to run walIndexRecover()`
+            : `Live WAL valid (${nextSnap.wal?.frames.length ?? 0} frames) · mxFrame=${nextSnap.shm?.header_0.mx_frame ?? 0}`,
+          bannerAlert: firstBad !== null && firstBad !== undefined,
+          snapshot: nextSnap,
+        };
+        scrubIndex = Math.max(0, nextSnap.vfs_events.length - 1);
+        renderAll();
+      },
+      () => renderAll()
+    );
 
     selectedPageNo = renderBTreeInspector(snap, {
       selectedPageNo,
@@ -160,6 +164,17 @@ async function boot(): Promise<void> {
     renderShmInspector(snap, lastDiff);
     scrubIndex = renderSqlAndScrubber(snap, scrubIndex);
     renderLiveSpecCard(snap, engine.meta);
+  };
+
+  const focusWalFrame = (idx: number) => {
+    const f = state.snapshot.wal?.frames.find((x) => x.index === idx);
+    if (!f) return;
+    selectedFrame = f.index;
+    hex.arena = ArenaFile.Wal;
+    hex.windowStart = f.file_offset;
+    hex.activeSpanField = `f${f.index}.cksum`;
+    hex.note = `Focused Frame ${f.index} header + checksum at +0x${f.file_offset.toString(16)}`;
+    renderAll();
   };
 
   const resetToScenario = (id: ScenarioId) => {
@@ -184,6 +199,7 @@ async function boot(): Promise<void> {
     getState: () => state,
     setState: (s) => { state = s; },
     setSelectedFrame: (i) => { selectedFrame = i; },
+    focusWalFrame,
     setScrubIndex: (i) => { scrubIndex = i; },
     setLastDiff: (d) => { lastDiff = d; },
     resetToScenario,
