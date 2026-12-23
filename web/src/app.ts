@@ -1,8 +1,12 @@
-import { renderSummaryDrawers } from "./render_drawers";
+import { bindControls } from "./controls";
+import { renderBTreeInspector } from "./render_btree";
+import { renderLiveSpecCard } from "./render_drawers";
 import { renderHeroWalStrip } from "./render_hero";
+import { HexLoupeState, renderHexLoupe } from "./render_hex";
+import { CheckpointDiffEntry, renderShmInspector } from "./render_shm";
 import { renderSqlAndScrubber } from "./render_sql";
-import { executePowerCutRecovery, runScenario, ScenarioRunState } from "./scenarios";
-import { ScenarioId } from "./types";
+import { runScenario, ScenarioRunState } from "./scenarios";
+import { ArenaFile, ScenarioId } from "./types";
 import { WalEngine } from "./wasm_bridge";
 
 function initTheme(): void {
@@ -20,46 +24,40 @@ function initTheme(): void {
       btn.textContent = theme === "dark" ? "Light theme" : "Dark theme";
       btn.setAttribute("aria-pressed", String(theme === "dark"));
     }
-    if (!urlTheme && window.localStorage) {
-      window.localStorage.setItem("wal-anatomist-theme", theme);
-    }
+    if (!urlTheme && window.localStorage) window.localStorage.setItem("wal-anatomist-theme", theme);
   };
   apply(initial);
-
   document.getElementById("theme-toggle")?.addEventListener("click", () => {
     apply(root.getAttribute("data-theme") === "dark" ? "light" : "dark");
   });
 }
 
-function initTabs(): void {
+function activateTabById(tabId: string): void {
   const tabs = Array.from(document.querySelectorAll<HTMLButtonElement>("[role='tab']"));
   const panels = Array.from(document.querySelectorAll<HTMLElement>("[role='tabpanel']"));
+  const targetTab = tabs.find((t) => t.id === tabId);
+  if (!targetTab) return;
+  const panelId = targetTab.getAttribute("aria-controls");
+  tabs.forEach((t) => {
+    const sel = t === targetTab;
+    t.setAttribute("aria-selected", String(sel));
+    t.tabIndex = sel ? 0 : -1;
+  });
+  panels.forEach((p) => {
+    p.hidden = p.id !== panelId;
+  });
+}
 
-  const activate = (tab: HTMLButtonElement) => {
-    const target = tab.getAttribute("aria-controls");
-    tabs.forEach((t) => {
-      const sel = t === tab;
-      t.setAttribute("aria-selected", String(sel));
-      t.tabIndex = sel ? 0 : -1;
-    });
-    panels.forEach((p) => {
-      p.hidden = p.id !== target;
-    });
-  };
-
+function initTabs(): void {
+  const tabs = Array.from(document.querySelectorAll<HTMLButtonElement>("[role='tab']"));
   tabs.forEach((tab, idx) => {
-    tab.addEventListener("click", () => activate(tab));
+    tab.addEventListener("click", () => activateTabById(tab.id));
     tab.addEventListener("keydown", (ev) => {
-      if (ev.key === "ArrowRight") {
+      if (ev.key === "ArrowRight" || ev.key === "ArrowLeft") {
         ev.preventDefault();
-        const next = tabs[(idx + 1) % tabs.length];
-        activate(next);
+        const next = tabs[(idx + (ev.key === "ArrowRight" ? 1 : tabs.length - 1)) % tabs.length];
+        activateTabById(next.id);
         next.focus();
-      } else if (ev.key === "ArrowLeft") {
-        ev.preventDefault();
-        const prev = tabs[(idx - 1 + tabs.length) % tabs.length];
-        activate(prev);
-        prev.focus();
       }
     });
   });
@@ -72,8 +70,7 @@ function initialScenarioFromUrl(): ScenarioId {
 }
 
 async function boot(): Promise<void> {
-  const params = new URLSearchParams(window.location.search);
-  if (params.get("still") === "1") {
+  if (new URLSearchParams(window.location.search).get("still") === "1") {
     document.documentElement.setAttribute("data-still", "1");
   }
   initTheme();
@@ -82,7 +79,18 @@ async function boot(): Promise<void> {
   const engine = await WalEngine.create();
   let state: ScenarioRunState = runScenario(engine, initialScenarioFromUrl());
   let selectedFrame: number | null = state.snapshot.wal?.first_invalid_frame ?? 1;
+  let selectedPageNo = 1;
   let scrubIndex = Math.max(0, state.snapshot.vfs_events.length - 1);
+  let lastDiff: CheckpointDiffEntry | null = null;
+
+  const hex: HexLoupeState = {
+    arena: ArenaFile.Wal,
+    windowStart: state.stagedFlipOffset ? Math.floor(state.stagedFlipOffset / 128) * 128 : 0,
+    activeSpanField: state.stagedFlipOffset ? "f4.payload" : "wal.magic",
+    dbWriteUnlocked: false,
+    undoStack: [],
+    note: "",
+  };
 
   const scenarioSelect = document.getElementById("scenario-select") as HTMLSelectElement | null;
   if (scenarioSelect) scenarioSelect.value = state.id;
@@ -92,74 +100,83 @@ async function boot(): Promise<void> {
     document.body.dataset.wasmReady = "1";
     document.body.dataset.walBytes = String(snap.wal_len);
     document.body.dataset.syscallCount = String(snap.vfs_events.length);
-    if (state.recoveredRows !== null) {
-      document.body.dataset.recoveredRows = String(state.recoveredRows);
-    } else {
-      delete document.body.dataset.recoveredRows;
-    }
+    if (state.recoveredRows !== null) document.body.dataset.recoveredRows = String(state.recoveredRows);
+    else delete document.body.dataset.recoveredRows;
 
     renderHeroWalStrip(snap, state.banner, state.bannerAlert, {
       selectedFrame,
       onSelectFrame: (idx) => {
         selectedFrame = idx;
+        const f = snap.wal?.frames.find((x) => x.index === idx);
+        if (f) {
+          hex.arena = ArenaFile.Wal;
+          hex.windowStart = f.file_offset;
+          hex.activeSpanField = `f${idx}.cksum`;
+          hex.note = `Focused Frame ${idx} header + checksum at +0x${f.file_offset.toString(16)}`;
+        }
         renderAll();
       },
     });
+
+    renderHexLoupe(engine, snap, hex, () => {
+      const nextSnap = engine.snapshot();
+      const firstBad = nextSnap.wal?.first_invalid_frame;
+      state = {
+        ...state,
+        banner: firstBad
+          ? `Live checksum break at Frame ${firstBad} · Click Simulate Power Cut to run walIndexRecover()`
+          : `Live WAL valid (${nextSnap.wal?.frames.length ?? 0} frames) · mxFrame=${nextSnap.shm?.header_0.mx_frame ?? 0}`,
+        bannerAlert: firstBad !== null && firstBad !== undefined,
+        snapshot: nextSnap,
+      };
+      scrubIndex = Math.max(0, nextSnap.vfs_events.length - 1);
+      renderAll();
+    });
+
+    selectedPageNo = renderBTreeInspector(snap, {
+      selectedPageNo,
+      onSelectPage: (pg) => { selectedPageNo = pg; renderAll(); },
+      onJumpToHexOffset: (off, label) => {
+        hex.arena = ArenaFile.MainDb;
+        hex.windowStart = Math.floor(off / 8) * 8;
+        hex.activeSpanField = null;
+        hex.note = `Jumped from B-Tree map to ${label} (+0x${off.toString(16)})`;
+        activateTabById("tab-hex");
+        renderAll();
+      },
+    });
+    renderShmInspector(snap, lastDiff);
     scrubIndex = renderSqlAndScrubber(snap, scrubIndex);
-    renderSummaryDrawers(snap, selectedFrame, engine.meta);
+    renderLiveSpecCard(snap, engine.meta);
   };
 
+  const resetToScenario = (id: ScenarioId) => {
+    state = runScenario(engine, id);
+    selectedFrame = state.snapshot.wal?.first_invalid_frame ?? 1;
+    scrubIndex = Math.max(0, state.snapshot.vfs_events.length - 1);
+    hex.arena = ArenaFile.Wal;
+    hex.windowStart = state.stagedFlipOffset ? Math.floor(state.stagedFlipOffset / 128) * 128 : 0;
+    hex.activeSpanField = state.stagedFlipOffset ? "f4.payload" : "wal.magic";
+    hex.undoStack = [];
+    hex.note = "";
+    lastDiff = null;
+    renderAll();
+  };
+
+  bindControls({
+    engine,
+    hex,
+    getState: () => state,
+    setState: (s) => { state = s; },
+    setSelectedFrame: (i) => { selectedFrame = i; },
+    setScrubIndex: (i) => { scrubIndex = i; },
+    setLastDiff: (d) => { lastDiff = d; },
+    resetToScenario,
+    renderAll,
+    renderScrubOnly: (i) => { scrubIndex = renderSqlAndScrubber(state.snapshot, i); },
+  });
+
   renderAll();
-
-  document.getElementById("btn-power-cut")?.addEventListener("click", () => {
-    state = executePowerCutRecovery(engine, state);
-    selectedFrame = state.snapshot.wal?.first_invalid_frame ?? state.snapshot.wal?.last_valid_commit_frame ?? 1;
-    scrubIndex = Math.max(0, state.snapshot.vfs_events.length - 1);
-    renderAll();
-  });
-
-  document.getElementById("btn-reset-scenario")?.addEventListener("click", () => {
-    state = runScenario(engine, state.id);
-    selectedFrame = state.snapshot.wal?.first_invalid_frame ?? 1;
-    scrubIndex = Math.max(0, state.snapshot.vfs_events.length - 1);
-    renderAll();
-  });
-
-  scenarioSelect?.addEventListener("change", () => {
-    const nextId = (scenarioSelect.value as ScenarioId) || "torn-frame";
-    state = runScenario(engine, nextId);
-    selectedFrame = state.snapshot.wal?.first_invalid_frame ?? 1;
-    scrubIndex = Math.max(0, state.snapshot.vfs_events.length - 1);
-    renderAll();
-  });
-
-  document.getElementById("btn-exec-sql")?.addEventListener("click", () => {
-    const input = document.getElementById("sql-input") as HTMLTextAreaElement | null;
-    const connSel = document.getElementById("sql-conn-select") as HTMLSelectElement | null;
-    if (!input || !connSel) return;
-    const sql = input.value.trim();
-    if (!sql) return;
-    const slot = Number(connSel.value) || 0;
-    const rc = engine.execSql(slot, sql);
-    const snap = engine.snapshot();
-    state = {
-      ...state,
-      banner:
-        rc === 0
-          ? `Conn ${slot === 0 ? "A" : "B"} executed SQL · WAL=${snap.wal_len.toLocaleString()} B · ${snap.vfs_events.length} VFS syscalls`
-          : `Conn ${slot === 0 ? "A" : "B"} error: ${snap.last_error ?? `rc=${rc}`}`,
-      bannerAlert: rc !== 0 || snap.wal?.first_invalid_frame !== null,
-      snapshot: snap,
-    };
-    scrubIndex = Math.max(0, snap.vfs_events.length - 1);
-    renderAll();
-  });
-
-  const scrubber = document.getElementById("vfs-scrubber") as HTMLInputElement | null;
-  scrubber?.addEventListener("input", () => {
-    scrubIndex = Number(scrubber.value) || 0;
-    scrubIndex = renderSqlAndScrubber(state.snapshot, scrubIndex);
-  });
 }
 
 boot().catch((err) => {

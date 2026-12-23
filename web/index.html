@@ -70,13 +70,90 @@
 
       <section id="drawers" class="drawer-section" aria-label="Deep inspection drawers">
         <div class="drawer-tabs" role="tablist" aria-label="Inspection views">
-          <button id="tab-sql" class="tab-btn" role="tab" aria-selected="true" aria-controls="panel-sql" type="button" tabindex="0">1. SQL &amp; VFS Scrubber</button>
-          <button id="tab-hex" class="tab-btn" role="tab" aria-selected="false" aria-controls="panel-hex" type="button" tabindex="-1">2. Hex Loupe</button>
-          <button id="tab-btree" class="tab-btn" role="tab" aria-selected="false" aria-controls="panel-btree" type="button" tabindex="-1">3. Main DB B-Tree</button>
-          <button id="tab-shm" class="tab-btn" role="tab" aria-selected="false" aria-controls="panel-shm" type="button" tabindex="-1">4. SHM 136 B Index</button>
+          <button id="tab-hex" class="tab-btn" role="tab" aria-selected="true" aria-controls="panel-hex" type="button" tabindex="0">1. Synchronized Hex Loupe</button>
+          <button id="tab-btree" class="tab-btn" role="tab" aria-selected="false" aria-controls="panel-btree" type="button" tabindex="-1">2. Main DB 4 KB B-Tree</button>
+          <button id="tab-shm" class="tab-btn" role="tab" aria-selected="false" aria-controls="panel-shm" type="button" tabindex="-1">3. SHM &amp; Checkpoint Diff</button>
+          <button id="tab-sql" class="tab-btn" role="tab" aria-selected="false" aria-controls="panel-sql" type="button" tabindex="-1">4. SQL &amp; VFS Scrubber</button>
         </div>
 
-        <div id="panel-sql" class="drawer-panel drawer-grid" role="tabpanel" aria-labelledby="tab-sql">
+        <div id="panel-hex" class="drawer-panel" role="tabpanel" aria-labelledby="tab-hex">
+          <div class="tool-bar">
+            <div class="tool-group" role="group" aria-label="Arena file selector">
+              <button id="hex-arena-wal" class="btn btn-sm" type="button" aria-pressed="true">-wal</button>
+              <button id="hex-arena-main" class="btn btn-sm" type="button" aria-pressed="false">main.db</button>
+              <button id="hex-arena-shm" class="btn btn-sm" type="button" aria-pressed="false">-shm</button>
+            </div>
+            <div class="tool-group">
+              <label class="sr-only" for="flip-frame-select">Target WAL frame</label>
+              <select id="flip-frame-select" class="select-ctrl" aria-label="Target WAL frame"></select>
+              <button id="btn-flip-frame" class="btn btn-sm" type="button">Flip 1 bit in Frame</button>
+              <button id="btn-truncate-mid" class="btn btn-sm" type="button">Truncate mid-commit</button>
+              <button id="btn-hex-undo" class="btn btn-sm" type="button" disabled>Undo</button>
+              <button id="btn-unlock-db" class="btn btn-sm" type="button" aria-pressed="false">Unlock Main DB writes</button>
+            </div>
+          </div>
+          <div class="hex-nav">
+            <button id="btn-hex-prev" class="btn btn-sm" type="button">&larr; -128 B</button>
+            <span id="hex-window-label" class="mono small-muted">0x0000..0x0080</span>
+            <button id="btn-hex-next" class="btn btn-sm" type="button">+128 B &rarr;</button>
+          </div>
+          <div id="hex-hover-readout" class="step-detail mono" aria-live="polite"></div>
+          <div class="drawer-grid">
+            <div class="panel-card hex-scroll" aria-label="Interactive hex dump">
+              <div id="hex-grid" class="hex-grid"></div>
+            </div>
+            <div class="panel-card">
+              <div class="panel-head"><h2>Decoded Struct Fields</h2><span class="mono small-muted">Click to focus bytes</span></div>
+              <div id="hex-span-list" class="span-list"></div>
+            </div>
+          </div>
+        </div>
+
+        <div id="panel-btree" class="drawer-panel" role="tabpanel" aria-labelledby="tab-btree" hidden>
+          <div class="panel-card">
+            <div class="panel-head">
+              <h2>4 KB Main DB Page &amp; Cell Layout</h2>
+              <div id="btree-page-nav" class="tool-group"></div>
+            </div>
+            <p id="btree-page-meta" class="mono small-muted"></p>
+            <div id="btree-byte-bar" class="btree-bar" role="img" aria-label="Proportional 4 KB B-tree page byte map"></div>
+            <div id="btree-bar-legend" class="btree-legend"></div>
+            <div class="table-scroll">
+              <table class="data-table">
+                <thead><tr><th>Cell</th><th>Offset (Len)</th><th>RowID / Child</th><th>Payload</th><th>Record Preview</th><th>Hex</th></tr></thead>
+                <tbody id="btree-cells-body"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <div id="panel-shm" class="drawer-panel" role="tabpanel" aria-labelledby="tab-shm" hidden>
+          <div class="tool-bar">
+            <button id="btn-pin-reader" class="btn btn-sm" type="button">Pin Conn B Reader</button>
+            <button id="btn-ckpt-passive" class="btn btn-sm" type="button">Run PASSIVE Checkpoint</button>
+            <button id="btn-ckpt-truncate" class="btn btn-primary btn-sm" type="button">Run TRUNCATE Checkpoint</button>
+            <button id="btn-release-reader" class="btn btn-sm" type="button">Release Conn B (COMMIT)</button>
+          </div>
+          <div class="drawer-grid">
+            <div class="panel-card">
+              <div class="panel-head"><h2>PASSIVE vs TRUNCATE Live Diff</h2><span class="mono small-muted">aReadMark[1] contention</span></div>
+              <div id="ckpt-diff-card"></div>
+              <h3 class="sub-head">Dual walIndexHdr (136 B)</h3>
+              <div id="shm-hdr-card"></div>
+            </div>
+            <div class="panel-card">
+              <div class="panel-head"><h2>SQLITE_SHM_NLOCK Table (8 Slots)</h2><span class="mono small-muted">Per-handle xShmLock state</span></div>
+              <div class="table-scroll">
+                <table class="data-table">
+                  <thead><tr><th>Slot</th><th>Lock Holder</th><th>aReadMark</th></tr></thead>
+                  <tbody id="shm-locks-body"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div id="panel-sql" class="drawer-panel drawer-grid" role="tabpanel" aria-labelledby="tab-sql" hidden>
           <div class="panel-card">
             <div class="panel-head">
               <h2>Multi-Connection SQL Console</h2>
@@ -106,18 +183,6 @@
             <ol id="vfs-event-list" class="vfs-list"></ol>
           </div>
         </div>
-
-        <div id="panel-hex" class="drawer-panel" role="tabpanel" aria-labelledby="tab-hex" hidden>
-          <div id="hex-summary" class="spec-card"></div>
-        </div>
-
-        <div id="panel-btree" class="drawer-panel" role="tabpanel" aria-labelledby="tab-btree" hidden>
-          <div id="btree-summary" class="spec-card"></div>
-        </div>
-
-        <div id="panel-shm" class="drawer-panel" role="tabpanel" aria-labelledby="tab-shm" hidden>
-          <div id="shm-summary" class="spec-card"></div>
-        </div>
       </section>
 
       <section id="architecture" class="arch-section" aria-labelledby="arch-heading">
@@ -126,7 +191,7 @@
             <p class="kicker">How This Instrument Works</p>
             <h2 id="arch-heading">Unmodified SQLite C engine, custom instrumented VFS, pure-Rust binary decoders.</h2>
             <p>Every frame above is produced live inside your browser by compiled SQLite 3.49.2 talking to an in-memory <code>sqlite3_vfs</code> (<code>iVersion = 2</code>). Writes land in working buffers and commit to durable buffers only on <code>xSync</code>; multi-connection locks track per-handle masks across all 8 <code>SQLITE_SHM_NLOCK</code> slots so a pinned reader genuinely blocks <code>TRUNCATE</code> checkpoints with <code>SQLITE_BUSY</code>.</p>
-            <p>Rust decoders independently parse the 100-byte DB header, B-tree pages, 32-byte WAL header, 4,120-byte rolling <code>(s0, s1)</code> frames, and 136-byte dual <code>walIndexHdr</code> / <code>aReadMark[0..4]</code> control block.</p>
+            <p>Rust decoders independently parse the 100-byte DB header, B-tree pages with overflow pointers, 32-byte WAL header, 4,120-byte rolling <code>(s0, s1)</code> frames, and 136-byte dual <code>walIndexHdr</code> / <code>aReadMark[0..4]</code> control block.</p>
           </div>
           <div id="live-spec-card" class="spec-card" aria-label="Measured build and arena specifications"></div>
         </div>

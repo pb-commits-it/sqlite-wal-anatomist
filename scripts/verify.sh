@@ -36,8 +36,9 @@ if [ ! -d "${ROOT}/web/node_modules/esbuild" ]; then
 fi
 npm run build --prefix "${ROOT}/web"
 
-echo "==> Headless Chrome DOM + WASM live scenario tests"
+echo "==> Headless Chrome DOM + WASM live scenario & inspector tests"
 flock /tmp/field-ui-chrome.lock node "${ROOT}/tools/test_wasm_dom.mjs" "${ROOT}/web/dist"
+flock /tmp/field-ui-chrome.lock node "${ROOT}/tools/test_inspector_scenarios.mjs" "${ROOT}/web/dist"
 
 echo "==> Ensure & run pinned security scanners (gitleaks + cargo-audit + npm audit)"
 "${ROOT}/scripts/install_toolchain.sh" security
