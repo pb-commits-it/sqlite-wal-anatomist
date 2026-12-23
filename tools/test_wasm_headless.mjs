@@ -1,0 +1,131 @@
+import fs from "node:fs";
+import path from "node:path";
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+
+const WASM_PATH = path.resolve(process.argv[2] || "dist/wal_anatomist.wasm");
+const MAX_WASM_BYTES = 1_100_000;
+
+assert.ok(fs.existsSync(WASM_PATH), `Missing WASM artifact: ${WASM_PATH}`);
+const wasmBytes = fs.readFileSync(WASM_PATH);
+assert.ok(
+  wasmBytes.length < MAX_WASM_BYTES,
+  `WASM size ${wasmBytes.length} bytes exceeds ${MAX_WASM_BYTES} byte budget`
+);
+
+let memory;
+const view = () => new DataView(memory.buffer);
+const bytes = () => new Uint8Array(memory.buffer);
+
+const wasiImports = {
+  wasi_snapshot_preview1: {
+    args_sizes_get: (argc, bufSz) => { view().setUint32(argc, 0, true); view().setUint32(bufSz, 0, true); return 0; },
+    args_get: () => 0,
+    environ_sizes_get: (cnt, bufSz) => { view().setUint32(cnt, 0, true); view().setUint32(bufSz, 0, true); return 0; },
+    environ_get: () => 0,
+    clock_time_get: (_id, _prec, outPtr) => { view().setBigUint64(outPtr, BigInt(Date.now()) * 1_000_000n, true); return 0; },
+    random_get: (bufPtr, bufLen) => { crypto.randomFillSync(bytes().subarray(bufPtr, bufPtr + bufLen)); return 0; },
+    fd_write: (_fd, iovsPtr, iovsLen, nwrittenPtr) => {
+      let total = 0;
+      const dv = view();
+      for (let i = 0; i < iovsLen; i++) total += dv.getUint32(iovsPtr + i * 8 + 4, true);
+      dv.setUint32(nwrittenPtr, total, true);
+      return 0;
+    },
+    fd_read: (_fd, _iovs, _len, nreadPtr) => { view().setUint32(nreadPtr, 0, true); return 0; },
+    fd_close: () => 0,
+    fd_seek: (_fd, _off, _wh, newOffPtr) => { view().setBigUint64(newOffPtr, 0n, true); return 0; },
+    fd_fdstat_get: () => 8,
+    fd_prestat_get: () => 8,
+    fd_prestat_dir_name: () => 8,
+    proc_exit: (code) => { throw new Error(`WASM proc_exit(${code})`); },
+    sched_yield: () => 0,
+  },
+};
+
+const mod = new WebAssembly.Module(wasmBytes);
+const imports = WebAssembly.Module.imports(mod);
+assert.ok(
+  imports.every((i) => i.module === "wasi_snapshot_preview1"),
+  `Unexpected WASM imports: ${JSON.stringify(imports)}`
+);
+const instance = await WebAssembly.instantiate(mod, wasiImports);
+const ex = instance.exports;
+memory = ex.memory;
+const dec = new TextDecoder();
+const enc = new TextEncoder();
+
+function readSnapshot() {
+  const ptr = ex.anatomist_snapshot_json_ptr();
+  const len = ex.anatomist_snapshot_json_len();
+  assert.ok(ptr > 0 && len > 0, "snapshot JSON must be non-empty");
+  return JSON.parse(dec.decode(bytes().subarray(ptr, ptr + len)));
+}
+
+function execSql(slot, sql) {
+  const raw = enc.encode(sql);
+  const ptr = ex.anatomist_alloc(raw.length);
+  bytes().set(raw, ptr);
+  const rc = ex.anatomist_exec_sql(slot, ptr, raw.length);
+  ex.anatomist_dealloc(ptr, raw.length);
+  return rc;
+}
+
+function readArenaByte(file, offset) {
+  const ptr = ex.anatomist_alloc(1);
+  const rc = ex.anatomist_arena_read(file, offset, ptr, 1);
+  const val = bytes()[ptr];
+  ex.anatomist_dealloc(ptr, 1);
+  assert.equal(rc, 0, `arena read failed rc=${rc}`);
+  return val;
+}
+
+// Test 1: Torn-frame 1-bit flip + real SQLite walIndexRecover() in WASM
+assert.equal(ex.anatomist_init(4096), 0);
+assert.equal(execSql(0, "CREATE TABLE ledger(id INTEGER PRIMARY KEY, label TEXT);"), 0);
+assert.equal(ex.anatomist_checkpoint(3), 0);
+assert.equal(execSql(0, "BEGIN; INSERT INTO ledger VALUES (1, 'tx1-committed'); COMMIT;"), 0);
+const s1 = readSnapshot();
+const tx1End = s1.wal.last_valid_commit_frame;
+assert.ok(tx1End >= 1);
+
+assert.equal(execSql(0, "BEGIN; INSERT INTO ledger VALUES (2, 'tx2-torn'); COMMIT;"), 0);
+const s2 = readSnapshot();
+const f2 = s2.wal.frames[tx1End];
+const flipOff = f2.file_offset + 24 + 64;
+const orig = readArenaByte(1, flipOff);
+assert.equal(ex.anatomist_corrupt_byte(1, flipOff, orig ^ 0x01), 0);
+
+const sCorrupt = readSnapshot();
+assert.equal(sCorrupt.wal.frames[tx1End].status, "ChecksumMismatch");
+
+assert.equal(ex.anatomist_simulate_power_cut(0), 0);
+assert.equal(execSql(0, "SELECT id, label FROM ledger ORDER BY id;"), 0);
+const sRecovered = readSnapshot();
+assert.deepEqual(sRecovered.last_query.rows, [["1", "tx1-committed"]]);
+
+// Test 2: Conn B pinned reader blocks TRUNCATE checkpoint until COMMIT in WASM
+assert.equal(ex.anatomist_init(4096), 0);
+assert.equal(execSql(0, "CREATE TABLE kv(k INTEGER PRIMARY KEY, v TEXT); INSERT INTO kv VALUES (1, 'a');"), 0);
+assert.equal(ex.anatomist_checkpoint(3), 0);
+assert.equal(execSql(1, "BEGIN; SELECT count(*) FROM kv;"), 0);
+assert.equal(execSql(0, "BEGIN; INSERT INTO kv VALUES (2, 'b'); COMMIT;"), 0);
+assert.equal(execSql(0, "BEGIN; INSERT INTO kv VALUES (3, 'c'); COMMIT;"), 0);
+
+const ckptRc = ex.anatomist_checkpoint(3);
+const sBusy = readSnapshot();
+assert.ok(ckptRc !== 0 || sBusy.last_checkpoint.busy, "TRUNCATE must report SQLITE_BUSY while Conn B pins snapshot");
+assert.ok(ex.anatomist_arena_len(1) > 0, "WAL remains non-empty while Conn B holds aReadMark");
+
+assert.equal(execSql(1, "COMMIT;"), 0);
+assert.equal(ex.anatomist_checkpoint(3), 0);
+assert.equal(ex.anatomist_arena_len(1), 0, "WAL shrinks to 0 B after Conn B commits");
+
+console.log(JSON.stringify({
+  ok: true,
+  wasmBytes: wasmBytes.length,
+  wasmKiB: Number((wasmBytes.length / 1024).toFixed(1)),
+  recoveredRows: sRecovered.last_query.rows,
+  busyBlockedTruncate: true,
+  walLenAfterRelease: ex.anatomist_arena_len(1),
+}, null, 2));

@@ -1,0 +1,11 @@
+title = "sqlite-wal-anatomist gitleaks configuration"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Exclude gitignored downloaded pinned toolchains and SHA-256-verified upstream SQLite amalgamation"
+paths = [
+  '''(^|/)\.toolchain/''',
+  '''(^|/)target/''',
+]

@@ -7,7 +7,7 @@ rust-version.workspace = true
 description = "SQLite 3 B-tree, WAL, and SHM binary decoders and instrumented WASM VFS bridge"
 
 [lib]
-crate-type = ["rlib"]
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }

@@ -72,23 +72,54 @@ install_binaryen() {
   tar -xzf "${tmp}/binaryen.tar.gz" -C "${TC}/binaryen" --strip-components=1
 }
 
+install_sqlite() {
+  local sq_dir="${TC}/sqlite3"
+  mkdir -p "${sq_dir}"
+  if [ -f "${sq_dir}/sqlite3.c" ] && [ -f "${sq_dir}/sqlite3.h" ]; then
+    (cd "${sq_dir}" && sha256sum -c "${ROOT}/csrc/SQLITE_SHA256.txt" >/dev/null)
+    return 0
+  fi
+  local tmp
+  tmp="$(mktemp -d)"
+  trap 'rm -rf "${tmp}"' RETURN
+  download_verified \
+    "https://www.sqlite.org/2025/sqlite-amalgamation-3490200.zip" \
+    "921fc725517a694df7df38a2a3dfede6684024b5788d9de464187c612afb5918" \
+    "${tmp}/sqlite-amalgamation.zip"
+  python3 - "${tmp}/sqlite-amalgamation.zip" "${sq_dir}" <<'PY'
+import pathlib, sys, zipfile
+zf_path, out_dir = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+with zipfile.ZipFile(zf_path) as zf:
+    for name in zf.namelist():
+        base = pathlib.Path(name).name
+        if base in ("sqlite3.c", "sqlite3.h"):
+            (out_dir / base).write_bytes(zf.read(name))
+PY
+  (cd "${sq_dir}" && sha256sum -c "${ROOT}/csrc/SQLITE_SHA256.txt")
+}
+
 case "${MODE}" in
   security)
     install_gitleaks
     install_cargo_audit
     ;;
+  sqlite)
+    install_sqlite
+    ;;
   wasm)
+    install_sqlite
     install_wasi_sdk
     install_binaryen
     ;;
   all)
     install_gitleaks
     install_cargo_audit
+    install_sqlite
     install_wasi_sdk
     install_binaryen
     ;;
   *)
-    echo "usage: $0 [security|wasm|all]" >&2
+    echo "usage: $0 [security|sqlite|wasm|all]" >&2
     exit 2
     ;;
 esac
