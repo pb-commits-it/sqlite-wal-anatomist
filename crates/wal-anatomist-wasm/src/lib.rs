@@ -1,6 +1,12 @@
-//! SQLite 3 binary format decoders and instrumented WASM VFS bridge.
+//! Pure-Rust SQLite 3 binary format decoders and instrumented WASM VFS bridge.
 
 #![forbid(unsafe_code)]
+
+pub mod btree;
+pub mod error;
+pub mod record;
+pub mod shm;
+pub mod wal;
 
 use serde::{Deserialize, Serialize};
 
