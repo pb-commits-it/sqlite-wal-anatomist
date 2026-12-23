@@ -30,10 +30,20 @@ echo "==> Build standalone WASM bundle (<1.1 MB)"
 echo "==> Headless Node.js WASM recovery & multi-connection SHM lock tests"
 node "${ROOT}/tools/test_wasm_headless.mjs" "${ROOT}/dist/wal_anatomist.wasm"
 
-echo "==> Ensure & run pinned security scanners (gitleaks + cargo-audit)"
+echo "==> Build offline static web bundle (TypeScript + esbuild + embedded WASM)"
+if [ ! -d "${ROOT}/web/node_modules/esbuild" ]; then
+  npm ci --include=dev --prefix "${ROOT}/web"
+fi
+npm run build --prefix "${ROOT}/web"
+
+echo "==> Headless Chrome DOM + WASM live scenario tests"
+flock /tmp/field-ui-chrome.lock node "${ROOT}/tools/test_wasm_dom.mjs" "${ROOT}/web/dist"
+
+echo "==> Ensure & run pinned security scanners (gitleaks + cargo-audit + npm audit)"
 "${ROOT}/scripts/install_toolchain.sh" security
 gitleaks dir --redact --exit-code 1 --no-banner .
 gitleaks git --redact --exit-code 1 --no-banner .
 cargo-audit audit
+npm audit --prefix "${ROOT}/web" --omit=dev --audit-level=high
 
 echo "verify.sh: ALL CHECKS PASSED"

@@ -8,7 +8,7 @@ permissions:
   contents: read
 
 jobs:
-  wasm-and-rust:
+  wasm-and-ui:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -24,6 +24,8 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
       - name: Install pinned SQLite 3.49.2, wasi-sdk, and binaryen (SHA-256 verified)
         run: ./scripts/install_toolchain.sh wasm
       - name: Format, clippy, and native Rust tests
@@ -35,6 +37,11 @@ jobs:
         run: |
           ./scripts/build_wasm.sh
           node tools/test_wasm_headless.mjs dist/wal_anatomist.wasm
+      - name: Build offline web bundle and run Chrome DOM tests
+        run: |
+          npm ci --include=dev --prefix web
+          npm run build --prefix web
+          flock /tmp/field-ui-chrome.lock node tools/test_wasm_dom.mjs web/dist
 
   security:
     runs-on: ubuntu-24.04
@@ -44,6 +51,9 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
       - name: Install pinned security scanners
         run: ./scripts/install_toolchain.sh security
       - name: Run gitleaks secret scan
@@ -52,3 +62,5 @@ jobs:
           .toolchain/bin/gitleaks git --redact --exit-code 1 --no-banner .
       - name: Run cargo audit
         run: .toolchain/bin/cargo-audit audit
+      - name: Run npm dependency audit
+        run: npm audit --prefix web --omit=dev --audit-level=high

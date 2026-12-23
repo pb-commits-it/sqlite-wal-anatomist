@@ -4,8 +4,11 @@ title = "sqlite-wal-anatomist gitleaks configuration"
 useDefault = true
 
 [[allowlists]]
-description = "Exclude root-level gitignored pinned toolchains and Cargo target directory"
+description = "Exclude root-level gitignored toolchains and build outputs"
 paths = [
   '''^\.toolchain/''',
   '''^target/''',
+  '''^dist/''',
+  '''^web/dist/''',
+  '''^web/node_modules/''',
 ]
