@@ -22,7 +22,7 @@ cargo ${CARGO_TC} build \
   --release \
   --locked
 
-RAW_WASM="${ROOT}/target/wasm32-wasip1/release/wal_anatomist_wasm.wasm"
+RAW_WASM="${CARGO_TARGET_DIR:-${ROOT}/target}/wasm32-wasip1/release/wal_anatomist_wasm.wasm"
 mkdir -p "${ROOT}/dist"
 OUT_WASM="${ROOT}/dist/wal_anatomist.wasm"
 

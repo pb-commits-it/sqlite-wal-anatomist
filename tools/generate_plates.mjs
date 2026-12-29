@@ -21,6 +21,15 @@ const BUNDLE = fs.existsSync(METRICS_FILE)
 const GZIP_KIB = (BUNDLE.wasmJsGzipBytes / 1024).toFixed(1);
 const BROTLI_KIB = (BUNDLE.wasmJsBrotliBytes / 1024).toFixed(1);
 
+const OFL_LICENSE_TEXT = fs.readFileSync(path.join(FONTS_DIR, "OFL-LICENSE.txt"), "utf8");
+
+function escapeXml(str) {
+  return str
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;");
+}
+
 function woff2DataUri(filename) {
   const buf = fs.readFileSync(path.join(FONTS_DIR, filename));
   return `data:font/woff2;base64,${buf.toString("base64")}`;
@@ -30,8 +39,8 @@ const FONT_CSS = [
   `@font-face { font-family: "Instrument Serif"; src: url("${woff2DataUri("instrument-serif-latin-400-normal.woff2")}") format("woff2"); font-weight: 400; font-style: normal; }`,
   `@font-face { font-family: "Inter Tight"; src: url("${woff2DataUri("inter-tight-latin-400-normal.woff2")}") format("woff2"); font-weight: 400; font-style: normal; }`,
   `@font-face { font-family: "Inter Tight"; src: url("${woff2DataUri("inter-tight-latin-600-normal.woff2")}") format("woff2"); font-weight: 600; font-style: normal; }`,
-  `@font-face { font-family: "IBM Plex Mono"; src: url("${woff2DataUri("ibm-plex-mono-latin-400-normal.woff2")}") format("woff2"); font-weight: 400; font-style: normal; }`,
-  `@font-face { font-family: "IBM Plex Mono"; src: url("${woff2DataUri("ibm-plex-mono-latin-600-normal.woff2")}") format("woff2"); font-weight: 600; font-style: normal; }`,
+  `@font-face { font-family: "IBM Plex Mono"; src: url("${woff2DataUri("IBMPlexMono-Regular-Latin1.woff2")}") format("woff2"); font-weight: 400; font-style: normal; }`,
+  `@font-face { font-family: "IBM Plex Mono"; src: url("${woff2DataUri("IBMPlexMono-SemiBold-Latin1.woff2")}") format("woff2"); font-weight: 600; font-style: normal; }`,
 ].join("\n");
 
 const THEMES = {
@@ -59,6 +68,9 @@ function renderPlate(mode) {
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-labelledby="plate-title plate-desc">
   <title id="plate-title">sqlite-wal-anatomist Architecture and Measured CPU Latency Plate (${mode})</title>
   <desc id="plate-desc">Four-stage WebAssembly architecture of sqlite-wal-anatomist with real SQLite 3.49.2, custom anatomist_vfs, pure-Rust binary decoders, and measured CPU benchmarks on Ryzen 7 9700X.</desc>
+  <metadata id="font-license">
+${escapeXml(OFL_LICENSE_TEXT.trimEnd())}
+  </metadata>
   <defs>
     <style>
 ${FONT_CSS}

@@ -26,7 +26,7 @@ SQLite's Write-Ahead Log is widely deployed yet opaque when failures happen:
   - Simulates abrupt power loss (`anatomist_simulate_power_cut`) by rolling main/WAL arenas strictly back to durable `xSync`-ed bytes, closing handles without clean checkpointing, wiping volatile `-shm`, reopening `Conn 0`, and executing a query so real SQLite runs `walIndexRecover()`.
 - **Pure-Rust binary decoders (`crates/wal-anatomist-wasm/src/`):**
   - `btree.rs` + `record.rs`: 100-byte DB header, 4 KB table/index leaf & interior B-tree pages, big-endian Huffman varints, SQLite overflow-page local payload calculation (`X`/`M`/`K`), and cell record previews.
-  - `wal.rs`: 32-byte WAL header (`0x377f0682` LE / `0x377f0683` BE), 4,120-byte frame headers, rolling `walChecksumBytes` verification, zero-page and salt-mismatch detection, and exact `ByteSpan` offset maps.
+  - `wal.rs`: 32-byte WAL header (`0x377f0682` LE / `0x377f0683` BE), 24-byte frame headers (4,120-byte frames at 4 KB page size), rolling `walChecksumBytes` verification, zero-page and salt-mismatch detection, and exact `ByteSpan` offset maps.
   - `shm.rs`: dual 48-byte `WalIndexHdr` copies (`[0..96)`) with native-endian checksum verification and 40-byte `WalCkptInfo` (`nBackfill`, `aReadMark[0..5]`, `aLock[0..8]`, `nBackfillAttempted`).
 - **Offline static UI (`web/`):** Zero runtime third-party dependencies, bundled local `.woff2` fonts (`Instrument Serif`, `Inter Tight`, `IBM Plex Mono`), light (`#EDEBE6`) and dark (`#0A1834`) themes, `?theme=light|dark&still=1&scenario=torn-frame|reader-pin|mid-truncate` deterministic URL flags, and strict CSP (`default-src 'self'; connect-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; font-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; object-src 'none';`). Because `connect-src 'none'` blocks even same-origin `fetch()`, the compiled `.wasm` binary is embedded in a same-origin static JS module (`web/dist/wal-wasm.js`) so the page executes with `0` `fetch`/`XHR` requests and `0` external requests. When self-hosting behind an HTTP server or CDN, add an HTTP `Content-Security-Policy: frame-ancestors 'none'` response header (meta CSP tags cannot set `frame-ancestors`).
 
@@ -42,7 +42,7 @@ Recorded on Linux x86_64 (`AMD Ryzen 7 9700X 8-Core Processor`, 16 threads, Node
 | Embedded JS WASM module (`web/dist/wal-wasm.js`, uncompressed base64) | **955,377 B (933.0 KiB)** | Base64 expansion (~1.33x) to keep CSP `connect-src 'none'` |
 | Embedded JS WASM module transfer (gzip -9 / brotli -11) | **413.3 KiB gzip / 348.0 KiB brotli** | `423,244 B` gzip · `356,359 B` brotli |
 | Application JS (`web/dist/app.js`) | **32,220 B (31.5 KiB)** | `10,707 B` gzipped (`10.5 KiB`) |
-| Stylesheet (`web/dist/styles.css`) + HTML (`web/dist/index.html`) | **16,963 B + 13,317 B** | Local offline `.woff2` fonts: `168 KiB` across 8 weights |
+| Stylesheet (`web/dist/styles.css`) + HTML (`web/dist/index.html`) | **16,951 B + 13,313 B** | Local offline `.woff2` fonts: `159.9 KiB` (`163,736 B`) across 8 weights |
 
 ### Runtime CPU Latency & Verification Gates
 
@@ -65,14 +65,15 @@ Recorded on Linux x86_64 (`AMD Ryzen 7 9700X 8-Core Processor`, 16 threads, Node
 
 ## Verification
 
-Requirements: Rust `1.85.0` (`wasm32-wasip1`, `rustfmt`, `clippy`), Node `22+`, Python 3, `curl`, `sha256sum`, and Google Chrome/Chromium.
+Requirements: Rust `1.85.0` (`wasm32-wasip1`, `rustfmt`, `clippy`), `cc`, `ar`, Node `22+`, `npm`, Python 3, `curl`, `sha256sum`, `tar`, `flock`, and Google Chrome/Chromium.
 
 ```bash
 ./scripts/verify.sh && ./scripts/security.sh
 ```
 
-- `./scripts/verify.sh` verifies the pinned SQLite `3.49.2` amalgamation SHA-256, runs `cargo fmt --check`, `cargo clippy -D warnings`, native Rust workspace tests, builds the `<1.1 MB` WASM bundle and offline web bundle, and runs headless WASM tests, Chrome DOM + Hex Loupe/frame-selector inspector tests, and the 12-state CDP + `axe-core` + SVG headroom suite.
+- `./scripts/verify.sh` verifies the pinned SQLite `3.49.2` amalgamation SHA-256, runs `cargo fmt --check`, `cargo clippy -D warnings`, native Rust workspace tests, builds the `<1.1 MB` WASM bundle and offline web bundle, verifies font provenance, OFL notices, SVG XML metadata, and README numeric parity (`tools/test_assets_and_docs.mjs`), and runs headless WASM tests, Chrome DOM + Hex Loupe/frame-selector inspector tests, and the 12-state CDP + `axe-core` + SVG headroom suite.
 - `./scripts/security.sh` installs SHA-256-pinned scanners and runs `gitleaks dir`, `gitleaks git`, `cargo-audit`, and `npm audit --audit-level=high` on `web/`.
+- Bare `cargo test` / `cargo clippy` invocations require the SHA-256-verified SQLite `3.49.2` amalgamation first via `./scripts/install_toolchain.sh sqlite` (or `ANATOMIST_SQLITE_DIR=/path/to/sqlite3`). Optional environment overrides: `CARGO_TARGET_DIR` (external Rust target directory), `CHROME_BIN` (Chrome/Chromium binary path), and `CHROME_LOCK_FILE` (lock file for serialized headless Chrome runs). For air-gapped verification, pre-populate `.toolchain/{sqlite3,wasi-sdk,binaryen,bin}` (checked by SHA-256 stamps without network fetches) and `web/node_modules` from `web/package-lock.json`.
 
 ```bash
 # Reproduce CPU latency benchmarks
@@ -90,7 +91,7 @@ python3 -m http.server 8080 --bind 127.0.0.1 --directory web/dist
 
 ## What Did Not Work on the First Pass
 
-- **Bare `wasm32-unknown-unknown` C compilation:** SQLite's amalgamation requires standard libc headers (`<stdlib.h>`, `<string.h>`, `<stdio.h>`, `<time.h>`) and `sqlite3_os_init` hooks; switching to pinned `wasi-sdk-25.0` targeting `wasm32-wasip1` with a tiny 16-function WASI preview1 shim solved this cleanly with zero host `sudo`.
+- **Bare `wasm32-unknown-unknown` C compilation:** SQLite's amalgamation requires standard libc headers (`<stdlib.h>`, `<string.h>`, `<stdio.h>`, `<time.h>`) and `sqlite3_os_init` hooks; switching to pinned `wasi-sdk-25.0` targeting `wasm32-wasip1` with a tiny 15-function WASI preview1 shim solved this cleanly with zero host `sudo`.
 - **Sector-padded duplicate WAL frames:** Without `SQLITE_IOCAP_POWERSAFE_OVERWRITE` in `xDeviceCharacteristics`, SQLite emits two WAL frames per single-page commit to pad disk sectors; enabling PSOW matches modern SQLite defaults (`SQLITE_DEFAULT_PSOW=1`) so each commit emits exactly one 4,120-byte frame per dirty page.
 - **`SQLITE_DEFAULT_MEMSTATUS=0` silently disables `sqlite3_hard_heap_limit64`:** Compiling with `MEMSTATUS=0` bypasses SQLite's heap accounting, rendering hard heap limits a no-op; enabling `SQLITE_DEFAULT_MEMSTATUS=1` + `sqlite3_config(SQLITE_CONFIG_MEMSTATUS, 1)` restored strict `SQLITE_NOMEM` enforcement with regression coverage in both native and WASM test suites.
 
@@ -101,4 +102,4 @@ MIT (`LICENSE`).
 ### Third-Party Assets
 
 - Upstream SQLite `3.49.2` amalgamation (`sqlite3.c`, `sqlite3.h`, verified against `csrc/SQLITE_SHA256.txt`) is dedicated to the public domain by its authors.
-- Bundled web fonts (`web/fonts/*.woff2`, also embedded in `assets/architecture-{light,dark}.svg`) — **Instrument Serif**, **Inter Tight**, and **IBM Plex Mono** — are redistributed under the **SIL Open Font License 1.1** (`web/fonts/OFL-LICENSE.txt`).
+- Bundled web fonts (`web/fonts/*.woff2`, also embedded with `<metadata id="font-license">` notices in `assets/architecture-{light,dark}.svg`) — **Instrument Serif**, **Inter Tight**, and **IBM Plex Mono** — are redistributed under the **SIL Open Font License 1.1** (`web/fonts/OFL-LICENSE.txt`; upstream sources, versions, and SHA-256 digests in `web/fonts/PROVENANCE.txt`).

@@ -126,6 +126,7 @@ export async function launchHeadlessChrome(chromeBin = findChromeBinary()) {
       "--no-sandbox",
       "--disable-gpu",
       "--disable-dev-shm-usage",
+      "--password-store=basic",
       "--remote-debugging-port=0",
       `--user-data-dir=${userData}`,
       "about:blank",

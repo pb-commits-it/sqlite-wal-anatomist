@@ -25,6 +25,9 @@ assert.ok(fs.existsSync(PLATE_DARK), `Missing dark architecture SVG plate at ${P
 for (const plate of [PLATE_LIGHT, PLATE_DARK]) {
   const txt = fs.readFileSync(plate, "utf8");
   assert.ok(txt.includes("data:font/woff2;base64,"), `SVG plate must embed bundled WOFF2 fonts: ${plate}`);
+  assert.ok(txt.includes('<metadata id="font-license">'), `SVG plate missing <metadata id="font-license">: ${plate}`);
+  assert.ok(txt.includes("SIL OPEN FONT LICENSE Version 1.1"), `SVG plate missing SIL OFL 1.1 notice: ${plate}`);
+  assert.ok(txt.includes('Reserved Font Name "Plex"'), `SVG plate missing IBM Plex RFN notice: ${plate}`);
 }
 
 const axeSrc = fs.readFileSync(AXE_PATH, "utf8");
@@ -147,6 +150,10 @@ try {
     await evalJson("document.fonts.ready");
     await new Promise((r) => setTimeout(r, 120));
     const check = await evalJson(`(() => {
+      const rootTag = document.documentElement?.tagName || "";
+      const hasParserError = document.querySelector("parsererror") !== null;
+      const metaEl = document.getElementById("font-license");
+      const metaText = metaEl ? (metaEl.textContent || "") : "";
       const texts = Array.from(document.querySelectorAll("text[data-max-w]"));
       const tight = [];
       for (const t of texts) {
@@ -155,8 +162,21 @@ try {
         const headroom = (maxW - actualW) / maxW;
         if (headroom < 0.08) tight.push({ text: t.textContent, actualW: Math.round(actualW), maxW, headroom: Number(headroom.toFixed(3)) });
       }
-      return { checked: texts.length, tight };
+      return {
+        rootTag,
+        hasParserError,
+        hasLicenseMeta: metaEl !== null,
+        hasOfl11: metaText.includes("SIL OPEN FONT LICENSE Version 1.1"),
+        hasPlexRfn: metaText.includes('Reserved Font Name "Plex"'),
+        checked: texts.length,
+        tight,
+      };
     })()`);
+    assert.equal(check.rootTag, "svg", `${name} SVG plate root tag must be 'svg', got '${check.rootTag}'`);
+    assert.equal(check.hasParserError, false, `${name} SVG plate triggered XML parsererror`);
+    assert.equal(check.hasLicenseMeta, true, `${name} SVG plate missing #font-license metadata node`);
+    assert.equal(check.hasOfl11, true, `${name} SVG plate #font-license missing SIL OFL 1.1 text`);
+    assert.equal(check.hasPlexRfn, true, `${name} SVG plate #font-license missing IBM Plex RFN notice`);
     assert.ok(check.checked > 0, `${name} SVG plate must annotate data-max-w bounds`);
     assert.equal(check.tight.length, 0, `${name} SVG plate headroom <8%: ${JSON.stringify(check.tight)}`);
     if (SHOTS_DIR) {

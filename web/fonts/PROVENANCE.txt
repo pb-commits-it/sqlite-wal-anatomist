@@ -1,0 +1,108 @@
+# Bundled Web Font Provenance (web/fonts/)
+#
+# All 8 bundled .woff2 files are redistributed under the SIL Open Font License 1.1
+# (see web/fonts/OFL-LICENSE.txt). The 3 IBM Plex Mono files are byte-for-byte
+# unmodified upstream Original Version binaries extracted from IBM's official
+# @ibm/plex-mono@2.5.0 release archive.
+
+file: IBMPlexMono-Regular-Latin1.woff2
+upstream_repo: https://github.com/IBM/plex
+release_tag: @ibm/plex-mono@2.5.0
+archive_url: https://github.com/IBM/plex/releases/download/%40ibm%2Fplex-mono%402.5.0/ibm-plex-mono.zip
+archive_sha256: 6d23f01257663d8cc49a0d64c22ced630b79e0e2a0ac08a0da86e9a38bbc481c
+archive_path: ibm-plex-mono/fonts/split/woff2/IBMPlexMono-Regular-Latin1.woff2
+bytes: 17544
+maxp_num_glyphs: 313
+name_id_1: IBM Plex Mono
+name_id_5: Version 2.005
+name_id_6: IBMPlexMono
+rfn_status: Unmodified upstream Original Version from IBM Corp. (Reserved Font Name "Plex")
+sha256: e8993d946649b9d01abb1ed06d574b19d8ea3e66b5c3948602db335c44c18e56
+
+file: IBMPlexMono-Medium-Latin1.woff2
+upstream_repo: https://github.com/IBM/plex
+release_tag: @ibm/plex-mono@2.5.0
+archive_url: https://github.com/IBM/plex/releases/download/%40ibm%2Fplex-mono%402.5.0/ibm-plex-mono.zip
+archive_sha256: 6d23f01257663d8cc49a0d64c22ced630b79e0e2a0ac08a0da86e9a38bbc481c
+archive_path: ibm-plex-mono/fonts/split/woff2/IBMPlexMono-Medium-Latin1.woff2
+bytes: 17868
+maxp_num_glyphs: 313
+name_id_1: IBM Plex Mono Medm
+name_id_5: Version 2.005
+name_id_6: IBMPlexMono-Medm
+rfn_status: Unmodified upstream Original Version from IBM Corp. (Reserved Font Name "Plex")
+sha256: 41201b658a328b9d00368215c2f1102770f80b15952ab82631e4006255e6365d
+
+file: IBMPlexMono-SemiBold-Latin1.woff2
+upstream_repo: https://github.com/IBM/plex
+release_tag: @ibm/plex-mono@2.5.0
+archive_url: https://github.com/IBM/plex/releases/download/%40ibm%2Fplex-mono%402.5.0/ibm-plex-mono.zip
+archive_sha256: 6d23f01257663d8cc49a0d64c22ced630b79e0e2a0ac08a0da86e9a38bbc481c
+archive_path: ibm-plex-mono/fonts/split/woff2/IBMPlexMono-SemiBold-Latin1.woff2
+bytes: 17872
+maxp_num_glyphs: 313
+name_id_1: IBM Plex Mono SmBld
+name_id_5: Version 2.005
+name_id_6: IBMPlexMono-SmBld
+rfn_status: Unmodified upstream Original Version from IBM Corp. (Reserved Font Name "Plex")
+sha256: b7acd05041ab65f3b7039e218ddd893065e11a07e85ea85019473152a51b6b7d
+
+file: instrument-serif-latin-400-normal.woff2
+upstream_repo: https://github.com/Instrument/instrument-serif
+release_tag: Version 1.000 (@fontsource/instrument-serif Latin subset)
+archive_path: files/instrument-serif-latin-400-normal.woff2
+bytes: 21032
+maxp_num_glyphs: 220
+name_id_1: Instrument Serif
+name_id_5: Version 1.000
+name_id_6: InstrumentSerif-Regular
+rfn_status: No Reserved Font Name declared by upstream
+sha256: 5eb09b5ac0e28b67c2f041c8ba6d244604ca0c0980d65912ab2d47fed84ddc31
+
+file: instrument-serif-latin-400-italic.woff2
+upstream_repo: https://github.com/Instrument/instrument-serif
+release_tag: Version 1.000 (@fontsource/instrument-serif Latin subset)
+archive_path: files/instrument-serif-latin-400-italic.woff2
+bytes: 22128
+maxp_num_glyphs: 220
+name_id_1: Instrument Serif
+name_id_5: Version 1.000
+name_id_6: InstrumentSerif-Italic
+rfn_status: No Reserved Font Name declared by upstream
+sha256: 5a51946dfffa82972bc98745359c46761515641fda557c25116459a9f83da4a7
+
+file: inter-tight-latin-400-normal.woff2
+upstream_repo: https://github.com/rsms/inter-tight
+release_tag: Version 3.004 (@fontsource/inter-tight Latin subset)
+archive_path: files/inter-tight-latin-400-normal.woff2
+bytes: 22016
+maxp_num_glyphs: 482
+name_id_1: Inter Tight
+name_id_5: Version 3.004
+name_id_6: InterTight-Regular
+rfn_status: No Reserved Font Name declared by upstream
+sha256: 6f32da94d4f26e98cb6ccd97034d306aa38945322c816f54a93c7d15dc0905b8
+
+file: inter-tight-latin-500-normal.woff2
+upstream_repo: https://github.com/rsms/inter-tight
+release_tag: Version 3.004 (@fontsource/inter-tight Latin subset)
+archive_path: files/inter-tight-latin-500-normal.woff2
+bytes: 22616
+maxp_num_glyphs: 482
+name_id_1: Inter Tight Medium
+name_id_5: Version 3.004
+name_id_6: InterTight-Medium
+rfn_status: No Reserved Font Name declared by upstream
+sha256: 6c0019f88d5bc179f2c972998ed8c14e779254566da9081c5e29f364a0a0aeb6
+
+file: inter-tight-latin-600-normal.woff2
+upstream_repo: https://github.com/rsms/inter-tight
+release_tag: Version 3.004 (@fontsource/inter-tight Latin subset)
+archive_path: files/inter-tight-latin-600-normal.woff2
+bytes: 22660
+maxp_num_glyphs: 482
+name_id_1: Inter Tight SemiBold
+name_id_5: Version 3.004
+name_id_6: InterTight-SemiBold
+rfn_status: No Reserved Font Name declared by upstream
+sha256: db1a039d03ed646ef6a899f9ff92bf2f6fe382a49f1b0992066e85caf88b5be9

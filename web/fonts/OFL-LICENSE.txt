@@ -1,6 +1,6 @@
 Instrument Serif: Copyright 2022 The Instrument Serif Project Authors (https://github.com/Instrument/instrument-serif)
 Inter Tight: Copyright 2022 The Inter Project Authors (https://github.com/rsms/inter-tight)
-IBM Plex Mono: Copyright 2017 IBM Corp. All rights reserved.
+IBM Plex Mono: Copyright © 2017 IBM Corp. with Reserved Font Name "Plex".
 
 This Font Software is licensed under the SIL Open Font License, Version 1.1.
 This license is copied below, and is also available with a FAQ at:

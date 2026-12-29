@@ -36,6 +36,9 @@ if [ "${CI:-}" = "true" ] || [ ! -d "${ROOT}/web/node_modules/esbuild" ] || [ "$
 fi
 npm run build --prefix "${ROOT}/web"
 
+echo "==> Verify font provenance, OFL notices, SVG XML metadata, and README parity"
+node "${ROOT}/tools/test_assets_and_docs.mjs"
+
 CHROME_LOCK="${CHROME_LOCK_FILE:-/tmp/sqlite-wal-anatomist-chrome.lock}"
 echo "==> Headless Chrome DOM + WASM live scenario, inspector, and 12-state CDP + axe-core tests"
 flock "${CHROME_LOCK}" node "${ROOT}/tools/test_wasm_dom.mjs" "${ROOT}/web/dist"

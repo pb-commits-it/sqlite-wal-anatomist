@@ -72,6 +72,12 @@ const wasmJsBuf = Buffer.from(finalWasmJs, "utf8");
 const appJsBuf = fs.readFileSync(path.join(DIST_DIR, "app.js"));
 const cssBuf = fs.readFileSync(path.join(DIST_DIR, "styles.css"));
 const htmlBuf = fs.readFileSync(path.join(DIST_DIR, "index.html"));
+const distFontsDir = path.join(DIST_DIR, "fonts");
+const woff2Files = fs.readdirSync(distFontsDir).filter((f) => f.endsWith(".woff2"));
+const fontsWoff2Bytes = woff2Files.reduce(
+  (sum, f) => sum + fs.statSync(path.join(distFontsDir, f)).size,
+  0
+);
 
 const metrics = {
   wasmRawBytes: wasmBuf.length,
@@ -86,6 +92,8 @@ const metrics = {
   appJsGzipBytes: zlib.gzipSync(appJsBuf, { level: 9 }).length,
   cssBytes: cssBuf.length,
   htmlBytes: htmlBuf.length,
+  fontsWoff2Bytes,
+  fontsWoff2Count: woff2Files.length,
 };
 fs.writeFileSync(path.join(DIST_DIR, "bundle-metrics.json"), JSON.stringify(metrics, null, 2) + "\n");
 console.log("web build complete:", JSON.stringify(metrics, null, 2));
