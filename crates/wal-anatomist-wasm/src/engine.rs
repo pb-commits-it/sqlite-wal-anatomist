@@ -16,6 +16,7 @@ use std::sync::Mutex;
 const SQLITE_OK: i32 = 0;
 const SQLITE_BUSY: i32 = 5;
 const SQLITE_LOCKED: i32 = 6;
+const ANATOMIST_IMPORT_RECOVERY_FAILED: i32 = 200;
 const SQLITE_SHM_NLOCK: usize = 8;
 pub const MAX_CONNS: usize = 6;
 const MAX_HANDLES: usize = 32;
@@ -77,6 +78,7 @@ extern "C" {
         out_len: *mut usize,
     ) -> i32;
     fn anatomist_c_import_flags(out_active: *mut u8, out_recovered: *mut u8);
+    fn anatomist_c_import_recovery_error(out_len: *mut usize) -> *const u8;
     fn anatomist_c_arena_len(file_kind: u8) -> u32;
     fn anatomist_c_arena_read(file_kind: u8, offset: u32, dst: *mut u8, len: u32) -> i32;
     fn anatomist_c_event_count() -> u32;
@@ -227,6 +229,14 @@ pub struct SnapshotIsolationSummary {
     pub readers: Vec<ReaderSlotSnapshot>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ImportOutcome {
+    /// Arena swapped cleanly (and when `recover_now == true`, open + quick_check + schema read succeeded).
+    Loaded,
+    /// Arena swapped with imported bytes, but post-swap SQLite open/recovery failed.
+    RecoveryFailed,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportDiagnostics {
     pub page_size: u32,
@@ -238,6 +248,7 @@ pub struct ImportDiagnostics {
     pub recovered: bool,
     pub quick_check_ok: Option<bool>,
     pub quick_check_message: Option<String>,
+    pub recovery_error: Option<String>,
     pub warnings: Vec<String>,
 }
 
@@ -481,10 +492,13 @@ pub fn simulate_power_cut(drop_unsynced_tail_frames: u32) -> Result<(), String> 
     }
 }
 
-pub fn import_arena(db_bytes: &[u8], wal_bytes: &[u8], recover_now: bool) -> Result<(), String> {
+pub fn import_arena(
+    db_bytes: &[u8],
+    wal_bytes: &[u8],
+    recover_now: bool,
+) -> Result<ImportOutcome, String> {
     let db_len = u32::try_from(db_bytes.len()).map_err(|_| "main.db exceeds u32".to_string())?;
     let wal_len = u32::try_from(wal_bytes.len()).map_err(|_| "-wal exceeds u32".to_string())?;
-    clear_wal_baseline();
     let wal_ptr = if wal_bytes.is_empty() {
         std::ptr::null()
     } else {
@@ -499,10 +513,17 @@ pub fn import_arena(db_bytes: &[u8], wal_bytes: &[u8], recover_now: bool) -> Res
             u8::from(recover_now),
         )
     };
-    if rc == SQLITE_OK {
+    if rc == SQLITE_OK || rc == ANATOMIST_IMPORT_RECOVERY_FAILED {
+        // Phase 2 swapped the live arena: always clear stale prior-arena checkpoint & WAL diff state.
+        clear_wal_baseline();
         *LAST_CKPT.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        Ok(())
+        if rc == SQLITE_OK {
+            Ok(ImportOutcome::Loaded)
+        } else {
+            Ok(ImportOutcome::RecoveryFailed)
+        }
     } else {
+        // Phase 1 pre-swap rejection: prior arena, LAST_CKPT, and WAL_BASELINE remain intact.
         Err(format!("import_arena failed ({rc}): {}", c_last_error()))
     }
 }
@@ -798,6 +819,14 @@ pub fn snapshot() -> Result<EngineSnapshot, String> {
         } else {
             (None, None)
         };
+        let mut rec_err_len = 0usize;
+        let rec_err_ptr = unsafe { anatomist_c_import_recovery_error(&mut rec_err_len) };
+        let recovery_error = if !rec_err_ptr.is_null() && rec_err_len > 0 {
+            let slice = unsafe { std::slice::from_raw_parts(rec_err_ptr, rec_err_len) };
+            Some(String::from_utf8_lossy(slice).into_owned())
+        } else {
+            None
+        };
         let (db_pg, wv, rv) = db_header
             .as_ref()
             .map(|h| (h.page_size, h.write_version, h.read_version))
@@ -842,6 +871,7 @@ pub fn snapshot() -> Result<EngineSnapshot, String> {
             recovered: import_recovered != 0,
             quick_check_ok,
             quick_check_message,
+            recovery_error,
             warnings,
         })
     } else {

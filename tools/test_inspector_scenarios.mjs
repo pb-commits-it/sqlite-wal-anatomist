@@ -430,13 +430,25 @@ try {
   assert.match(ckptComparatorCheck.lockedDiffText, /—/);
   assert.ok(!ckptComparatorCheck.lockedDiffText.includes("-1"), `SQLITE_LOCKED diff must never render -1: ${ckptComparatorCheck.lockedDiffText}`);
 
-  // 7. Local-only Fixture Export/Import (R6 accept=.wal,.db-wal, Page.downloadWillBegin, DOM.setFileInputFiles, R11 >24-frame window)
+  // 7. Local-only Fixture Export/Import (R6 accept=.wal,.db-wal, Page.downloadWillBegin, DOM.setFileInputFiles, R11 >24-frame window, CR1)
   const sampleDbPath = path.join(REPO_ROOT, "crates", "wal-anatomist-wasm", "tests", "fixtures", "sample.db");
   const sampleWalPath = path.join(REPO_ROOT, "crates", "wal-anatomist-wasm", "tests", "fixtures", "sample.db-wal");
   const badFilePath = path.join(dlDir, "bad-fixture.db");
   fs.writeFileSync(badFilePath, Buffer.from("NOT_A_VALID_SQLITE_FILE_0123456789".repeat(10)));
+  const damagedDbPath = path.join(dlDir, "damaged-payload-frac.db");
+  const damagedBuf = Buffer.from(fs.readFileSync(sampleDbPath));
+  damagedBuf[21] = 0;
+  damagedBuf[22] = 0;
+  damagedBuf[23] = 0;
+  fs.writeFileSync(damagedDbPath, damagedBuf);
 
-  await evalJson(`(() => { document.getElementById("tab-sql").click(); return true; })()`);
+  await evalJson(`(() => {
+    const sel = document.getElementById("scenario-select");
+    sel.value = "torn-frame";
+    sel.dispatchEvent(new Event("change"));
+    document.getElementById("tab-sql").click();
+    return true;
+  })()`);
 
   const walAccept = await evalJson(`document.getElementById("input-import-wal")?.getAttribute("accept") || ""`);
   assert.ok(walAccept.includes(".wal") && walAccept.includes(".db-wal"), `R6: #input-import-wal accept must include .wal and .db-wal, got '${walAccept}'`);
@@ -449,13 +461,66 @@ try {
     await new Promise((r) => setTimeout(r, 80));
   };
 
-  // Negative test: malformed .db rejected without clobbering live arena
+  // Negative test (Phase 1 pre-swap rejection): bad magic rejected without clobbering live arena
+  const walBeforeBad = await evalJson(`Number(document.body.dataset.walBytes || 0)`);
   await setInputFiles("#input-import-db", [badFilePath]);
-  const badImportStatus = await evalJson(`(() => {
+  const badImport = await evalJson(`(() => {
     document.getElementById("btn-import-recover").click();
-    return document.getElementById("fixture-io-status")?.textContent || "";
+    return {
+      status: document.getElementById("fixture-io-status")?.textContent || "",
+      walBytes: Number(document.body.dataset.walBytes || 0),
+    };
   })()`);
-  assert.match(badImportStatus, /rejected|invalid/i, `Malformed DB must be rejected cleanly: ${badImportStatus}`);
+  const badImportStatus = badImport.status;
+  assert.match(badImportStatus, /prior arena preserved/i, `Phase 1 rejection must report prior arena preserved: ${badImportStatus}`);
+  assert.equal(badImport.walBytes, walBeforeBad, "Phase 1 rejection must keep live WAL bytes intact");
+
+  // CR1 regression test (Phase 2 post-swap recovery failure): damaged DB passes header check, swaps arena,
+  // fails SQLite open -> UI MUST NOT claim "prior arena preserved" and MUST adopt the post-import snapshot!
+  await setInputFiles("#input-import-db", [damagedDbPath]);
+  const damagedImport = await evalJson(`(() => {
+    document.getElementById("btn-import-recover").click();
+    const status = document.getElementById("fixture-io-status")?.textContent || "";
+    const pill = document.getElementById("recovery-pill")?.textContent || "";
+    const walBytes = Number(document.body.dataset.walBytes || -1);
+    const frameCount = document.querySelectorAll("[data-wal-frame]").length;
+    // Also verify subsequent SQL runs against the damaged imported DB consistently with UI state.
+    document.getElementById("sql-conn-select").value = "0";
+    document.getElementById("sql-input").value = "SELECT count(*) FROM sqlite_master;";
+    document.getElementById("btn-exec-sql").click();
+    const sqlErr = document.getElementById("sql-result")?.textContent || "";
+    return { status, pill, walBytes, frameCount, sqlErr };
+  })()`);
+  assert.ok(
+    !/prior arena preserved/i.test(damagedImport.status),
+    `CR1: post-swap recovery failure must NEVER claim 'prior arena preserved': ${damagedImport.status}`
+  );
+  assert.ok(
+    !/import rejected/i.test(damagedImport.status),
+    `CR1: post-swap recovery failure must NOT say 'Import rejected': ${damagedImport.status}`
+  );
+  assert.match(
+    damagedImport.status,
+    /imported.*recovery failed/i,
+    `CR1: status must clearly state imported + recovery failed: ${damagedImport.status}`
+  );
+  assert.match(
+    damagedImport.status,
+    /not a database/i,
+    `CR1: status must surface SQLite recovery error: ${damagedImport.status}`
+  );
+  assert.match(
+    damagedImport.pill,
+    /recovery failed/i,
+    `CR1: hero banner must adopt post-import recovery-failed state: ${damagedImport.pill}`
+  );
+  assert.equal(
+    damagedImport.walBytes,
+    0,
+    `CR1: UI must adopt swapped 0-byte WAL snapshot (got ${damagedImport.walBytes} B from stale prior arena)`
+  );
+  assert.equal(damagedImport.frameCount, 0, "CR1: hero strip must clear stale prior WAL frames after swap");
+  assert.match(damagedImport.sqlErr, /not a database/i);
 
   // Stage real sample.db + sample.db-wal raw (pre-recovery) -> Frame 3 SaltMismatch visible in hero strip
   await setInputFiles("#input-import-db", [sampleDbPath]);
@@ -523,7 +588,7 @@ try {
   assert.equal(extReqs.length, 0, `External requests during inspector scenarios: ${JSON.stringify(extReqs)}`);
   assert.equal(fetchReqs.length, 0, `Fetch/XHR requests during inspector scenarios: ${JSON.stringify(fetchReqs)}`);
 
-  const fixtureIoCheck = { walAccept, badImportStatus, stagedSample, recoveredSample, downloads, largeWalCheck };
+  const fixtureIoCheck = { walAccept, badImportStatus, damagedImport, stagedSample, recoveredSample, downloads, largeWalCheck };
   console.log(JSON.stringify({ ok: true, syncCheck, hexCheck, btreeCheck, shmCheck, multiReaderCheck, faultDiffCheck, ckptComparatorCheck, fixtureIoCheck }, null, 2));
 } finally {
   await close();

@@ -3,7 +3,7 @@ use std::sync::Mutex;
 use wal_anatomist_wasm::engine::{
     checkpoint, checkpoint_on, close_conn, corrupt_byte, exec_sql, frame_checksum_diff,
     import_arena, init_engine, inject_fault, memory_used, read_arena, simulate_power_cut, snapshot,
-    truncate_wal, CheckpointMode, FaultKind,
+    truncate_wal, CheckpointMode, FaultKind, ImportOutcome,
 };
 use wal_anatomist_wasm::shm::READMARK_NOT_USED;
 use wal_anatomist_wasm::wal::{FrameStatus, WalFileDecoded};
@@ -1001,7 +1001,9 @@ fn import_real_sample_db_and_wal_fixture_stage_then_recover() {
     let _g = lock_engine();
 
     // Stage raw (recover_now = false): inspect raw 3-frame WAL with Frame 3 SaltMismatch, -shm unmapped.
-    import_arena(FIXTURE_SAMPLE_DB, FIXTURE_SAMPLE_WAL, false).expect("stage raw fixture");
+    let stage_out =
+        import_arena(FIXTURE_SAMPLE_DB, FIXTURE_SAMPLE_WAL, false).expect("stage raw fixture");
+    assert_eq!(stage_out, ImportOutcome::Loaded);
     let raw_snap = snapshot().expect("raw snapshot");
     assert_eq!(raw_snap.main_db_len, FIXTURE_SAMPLE_DB.len());
     assert_eq!(raw_snap.wal_len, FIXTURE_SAMPLE_WAL.len());
@@ -1019,6 +1021,7 @@ fn import_real_sample_db_and_wal_fixture_stage_then_recover() {
     assert_eq!(diag_raw.page_size, 4096);
     assert!(!diag_raw.recovered);
     assert_eq!(diag_raw.quick_check_ok, None);
+    assert_eq!(diag_raw.recovery_error, None);
 
     // R3: opening & closing a connection on raw-imported WAL does not auto-checkpoint or delete -wal.
     let _ = exec_sql(1, "SELECT 1;");
@@ -1037,6 +1040,7 @@ fn import_real_sample_db_and_wal_fixture_stage_then_recover() {
         .as_ref()
         .expect("import_diagnostics preserved after recovery");
     assert!(diag_rec.recovered);
+    assert_eq!(diag_rec.recovery_error, None);
     assert_eq!(
         diag_rec.quick_check_ok,
         Some(true),
@@ -1055,12 +1059,15 @@ fn import_real_sample_db_and_wal_fixture_stage_then_recover() {
 #[test]
 fn import_db_only_without_wal_handles_empty_slice_cleanly() {
     let _g = lock_engine();
-    import_arena(FIXTURE_SAMPLE_DB, &[], true).expect("import db-only with empty WAL slice");
+    let out =
+        import_arena(FIXTURE_SAMPLE_DB, &[], true).expect("import db-only with empty WAL slice");
+    assert_eq!(out, ImportOutcome::Loaded);
     let snap = snapshot().expect("snapshot");
     assert_eq!(snap.main_db_len, FIXTURE_SAMPLE_DB.len());
     assert_eq!(snap.wal_len, 0);
     let diag = snap.import_diagnostics.as_ref().expect("diagnostics");
     assert!(diag.recovered);
+    assert_eq!(diag.recovery_error, None);
     assert_eq!(diag.quick_check_ok, Some(true));
     let q = exec_sql(0, "SELECT id, account FROM ledger ORDER BY id;").expect("query main.db");
     assert_eq!(q.rows.len(), 1);
@@ -1141,4 +1148,90 @@ fn import_rejects_bad_magic_truncated_and_oversized_without_clobbering() {
     // Prior live arena must remain 100% intact!
     let q = exec_sql(0, "SELECT id, tag FROM guard_tbl;").expect("prior arena unharmed");
     assert_eq!(q.rows, vec![vec![s("7"), s("still-alive")]]);
+}
+
+#[test]
+fn import_damaged_db_post_swap_recovery_failure_reports_honest_state() {
+    type DamageCase = (&'static str, fn(&mut [u8]), &'static str);
+    let _g = lock_engine();
+
+    let cases: [DamageCase; 3] = [
+        (
+            "zeroed payload-fraction bytes 21..24",
+            |buf| {
+                buf[21] = 0;
+                buf[22] = 0;
+                buf[23] = 0;
+            },
+            "not a database",
+        ),
+        (
+            "unknown file-format version bytes 18..20",
+            |buf| {
+                buf[18] = 3;
+                buf[19] = 3;
+            },
+            "not a database",
+        ),
+        (
+            "corrupt page-1 B-tree type byte at offset 100",
+            |buf| {
+                buf[100] = 0xff;
+            },
+            "malformed",
+        ),
+    ];
+
+    for (label, mutate, expected_err_substr) in cases {
+        init_engine(4096).expect("init prior arena");
+        exec_sql(
+            0,
+            "CREATE TABLE guard_tbl (id INTEGER PRIMARY KEY, tag TEXT);
+             INSERT INTO guard_tbl VALUES (1, 'prior-state');",
+        )
+        .expect("seed prior arena");
+        let _ = checkpoint(CheckpointMode::Truncate).expect("populate last_checkpoint");
+        let prior_snap = snapshot().expect("prior snapshot");
+        assert!(prior_snap.last_checkpoint.is_some());
+
+        let mut damaged = FIXTURE_SAMPLE_DB.to_vec();
+        mutate(&mut damaged);
+
+        // CR1: Passes Phase 1 header checks, swaps arena, then fails SQLite open/recovery.
+        let outcome =
+            import_arena(&damaged, &[], true).expect("post-swap recovery failure returns Outcome");
+        assert_eq!(
+            outcome,
+            ImportOutcome::RecoveryFailed,
+            "case '{label}' must distinguish post-swap recovery failure from clean Loaded"
+        );
+
+        let snap = snapshot().expect("post-import snapshot");
+        assert_eq!(
+            snap.main_db_len,
+            damaged.len(),
+            "case '{label}': arena was swapped to damaged fixture"
+        );
+        assert_eq!(snap.wal_len, 0, "case '{label}': -wal replaced with 0 B");
+        assert!(
+            snap.last_checkpoint.is_none(),
+            "case '{label}': stale last_checkpoint from prior arena must be cleared on swap"
+        );
+        let diag = snap
+            .import_diagnostics
+            .as_ref()
+            .expect("import_diagnostics must be present");
+        assert!(
+            !diag.recovered,
+            "case '{label}': recovered must be false when SQLite recovery fails"
+        );
+        let rec_err = diag
+            .recovery_error
+            .as_deref()
+            .expect("recovery_error must capture SQLite failure text");
+        assert!(
+            rec_err.to_lowercase().contains(expected_err_substr),
+            "case '{label}': expected '{expected_err_substr}' in recovery_error, got '{rec_err}'"
+        );
+    }
 }

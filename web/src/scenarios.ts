@@ -200,7 +200,19 @@ export function runScenario(engine: WalEngine, id: ScenarioId): ScenarioRunState
 }
 
 export function executePowerCutRecovery(engine: WalEngine, prev: ScenarioRunState): ScenarioRunState {
-  engine.simulatePowerCut(0);
+  const cutRc = engine.simulatePowerCut(0);
+  if (cutRc !== 0) {
+    const snap = engine.snapshot();
+    const err = snap.import_diagnostics?.recovery_error ?? snap.last_error ?? `rc=${cutRc}`;
+    return {
+      ...prev,
+      banner: `Power-cut recovery failed: ${err}`,
+      bannerAlert: true,
+      recoveredRows: null,
+      readerObservedRows: {},
+      snapshot: snap,
+    };
+  }
   engine.execSql(0, "SELECT id, account, amount FROM ledger ORDER BY id;");
   const snap = engine.snapshot();
   const rowCount = snap.last_query.rows.length;

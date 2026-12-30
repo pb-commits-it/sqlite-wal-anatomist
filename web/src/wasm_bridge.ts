@@ -1,5 +1,8 @@
 import { ArenaFile, CheckpointMode, EngineSnapshot, FaultKind, FrameChecksumDiff } from "./types";
 
+/** Distinct positive return code when Phase 2 swapped the arena but post-swap SQLite recovery failed. */
+export const IMPORT_RECOVERY_FAILED = 200;
+
 interface WasmExports {
   memory: WebAssembly.Memory;
   anatomist_alloc(len: number): number;

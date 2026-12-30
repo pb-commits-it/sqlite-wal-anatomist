@@ -11,12 +11,12 @@ fs.mkdirSync(ASSETS_DIR, { recursive: true });
 const BUNDLE = fs.existsSync(METRICS_FILE)
   ? JSON.parse(fs.readFileSync(METRICS_FILE, "utf8"))
   : {
-      wasmRawBytes: 746839,
-      wasmRawKiB: 729.3,
-      wasmJsBytes: 995921,
-      wasmJsKiB: 972.6,
-      wasmJsGzipBytes: 441379,
-      wasmJsBrotliBytes: 370997,
+      wasmRawBytes: 747536,
+      wasmRawKiB: 730.0,
+      wasmJsBytes: 996849,
+      wasmJsKiB: 973.5,
+      wasmJsGzipBytes: 441105,
+      wasmJsBrotliBytes: 370477,
     };
 const GZIP_KIB = (BUNDLE.wasmJsGzipBytes / 1024).toFixed(1);
 const BROTLI_KIB = (BUNDLE.wasmJsBrotliBytes / 1024).toFixed(1);

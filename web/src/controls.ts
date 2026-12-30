@@ -2,7 +2,7 @@ import { HexLoupeState } from "./render_hex";
 import { CheckpointComparisonReport, CheckpointDiffEntry, CheckpointMatrixRow } from "./render_shm";
 import { executePowerCutRecovery, ScenarioRunState } from "./scenarios";
 import { ArenaFile, CheckpointMode, CheckpointResult, CkptPresetId, EngineSnapshot, FaultKind, ScenarioId } from "./types";
-import { decodeBase64, encodeBase64Chunked, WalEngine } from "./wasm_bridge";
+import { decodeBase64, encodeBase64Chunked, IMPORT_RECOVERY_FAILED, WalEngine } from "./wasm_bridge";
 
 export interface ControllerCtx {
   engine: WalEngine;
@@ -676,6 +676,7 @@ export function bindControls(ctx: ControllerCtx): void {
     }
     stagedDbBytes = new Uint8Array(await file.arrayBuffer());
     stagedDbName = file.name;
+    dbInput.value = "";
     setIoStatus(
       `Selected main.db: ${file.name} (${stagedDbBytes.length.toLocaleString()} B)` +
       (stagedWalBytes ? ` + ${stagedWalName} (${stagedWalBytes.length.toLocaleString()} B)` : " · optional -wal not selected") +
@@ -692,6 +693,7 @@ export function bindControls(ctx: ControllerCtx): void {
     }
     stagedWalBytes = new Uint8Array(await file.arrayBuffer());
     stagedWalName = file.name;
+    walInput.value = "";
     setIoStatus(
       (stagedDbBytes ? `Selected ${stagedDbName} (${stagedDbBytes.length.toLocaleString()} B) + ` : "Selected ") +
       `-wal: ${file.name} (${stagedWalBytes.length.toLocaleString()} B) — click Stage Raw or Import & Recover.`
@@ -725,6 +727,7 @@ export function bindControls(ctx: ControllerCtx): void {
       stagedWalBytes = walRaw;
       stagedDbName = `${file.name}#main.db`;
       stagedWalName = walRaw.length > 0 ? `${file.name}#-wal` : "";
+      bundleInput.value = "";
       setIoStatus(
         `Loaded bundle ${file.name}: main.db=${dbRaw.length.toLocaleString()} B, -wal=${walRaw.length.toLocaleString()} B — click Stage Raw or Import & Recover.`
       );
@@ -741,13 +744,21 @@ export function bindControls(ctx: ControllerCtx): void {
     const walBytes = stagedWalBytes ?? new Uint8Array(0);
     const rc = engine.importArena(stagedDbBytes, walBytes, recoverNow);
     const nextSnap = engine.snapshot();
-    if (rc !== 0) {
-      setIoStatus(
-        `Import rejected (prior arena preserved): ${nextSnap.last_error ?? `rc=${rc}`}`,
-        true
-      );
+    if (rc < 0) {
+      const errMsg =
+        rc === -1 && stagedDbBytes.length < 100
+          ? "main.db must be at least 100 bytes"
+          : nextSnap.last_error ?? `rc=${rc}`;
+      setIoStatus(`Import rejected (prior arena preserved): ${errMsg}`, true);
+      ctx.setState({ ...ctx.getState(), snapshot: nextSnap });
+      ctx.renderAll();
       return;
     }
+
+    const diag = nextSnap.import_diagnostics;
+    const recoveryFailed = rc === IMPORT_RECOVERY_FAILED || Boolean(diag?.recovery_error);
+    const pgSz = diag?.page_size ?? nextSnap.db_header?.page_size ?? 4096;
+
     hex.undoStack = [];
     hex.stagedWalOffset = null;
     hex.dbWriteUnlocked = false;
@@ -755,27 +766,51 @@ export function bindControls(ctx: ControllerCtx): void {
     const focusIdx = nextSnap.wal?.first_invalid_frame ?? 1;
     const focusFrame = nextSnap.wal?.frames.find((x) => x.index === focusIdx);
     hex.windowStart = focusFrame ? focusFrame.file_offset : 0;
-    hex.activeSpanField = focusFrame ? `f${focusFrame.index}.cksum` : "wal.magic";
-    hex.note = `Imported local fixture ${stagedDbName}`;
+    hex.activeSpanField = focusFrame ? `f${focusFrame.index}.cksum` : nextSnap.wal_len > 0 ? "wal.magic" : null;
+    hex.note = recoveryFailed
+      ? `Imported ${stagedDbName} (arena replaced; SQLite recovery failed — raw bytes available)`
+      : `Imported local fixture ${stagedDbName}`;
     ctx.setLastDiff(null);
     ctx.setComparison(null);
 
-    const diag = nextSnap.import_diagnostics;
+    const warnNote = diag && diag.warnings.length > 0 ? ` · ${diag.warnings.join("; ")}` : "";
+    if (recoveryFailed) {
+      const recErr =
+        diag?.recovery_error ?? nextSnap.last_error ?? "SQLite could not open or recover imported database";
+      setIoStatus(
+        `Imported ${stagedDbName} (arena replaced), recovery failed: ${recErr} ` +
+        `(${pgSz} B pages · db=${nextSnap.main_db_len.toLocaleString()} B · wal=${nextSnap.wal_len.toLocaleString()} B)${warnNote} · ` +
+        `Raw bytes loaded for Hex/B-tree inspection (Reset restores scenario).`,
+        true
+      );
+      ctx.setState({
+        ...ctx.getState(),
+        banner: `Imported fixture replaced arena, but SQLite recovery failed: ${recErr}`,
+        bannerAlert: true,
+        recoveredRows: null,
+        readerObservedRows: {},
+        snapshot: nextSnap,
+      });
+      ctx.setSelectedFrame(focusFrame ? focusFrame.index : 1);
+      ctx.setScrubIndex(Math.max(0, nextSnap.vfs_events.length - 1));
+      ctx.renderAll();
+      return;
+    }
+
     const qcNote =
       diag?.quick_check_ok === true
         ? "quick_check=ok"
         : diag?.quick_check_ok === false
           ? `quick_check=FAIL (${diag.quick_check_message ?? "error"})`
           : "pre-recovery raw";
-    const warnNote = diag && diag.warnings.length > 0 ? ` · ${diag.warnings.join("; ")}` : "";
     const statusText =
-      `Imported ${stagedDbName} (${diag?.page_size ?? 4096} B pages · db=${nextSnap.main_db_len.toLocaleString()} B · ` +
+      `Imported ${stagedDbName} (${pgSz} B pages · db=${nextSnap.main_db_len.toLocaleString()} B · ` +
       `wal=${nextSnap.wal_len.toLocaleString()} B · ${qcNote})${warnNote}`;
-    setIoStatus(statusText, Boolean(diag && (diag.quick_check_ok === false || !recoverNow && nextSnap.wal?.first_invalid_frame)));
+    setIoStatus(statusText, Boolean(diag && (diag.quick_check_ok === false || (!recoverNow && nextSnap.wal?.first_invalid_frame))));
     ctx.setState({
       ...ctx.getState(),
       banner: recoverNow
-        ? `Imported & recovered local fixture (${diag?.page_size ?? 4096} B page · ${qcNote})`
+        ? `Imported & recovered local fixture (${pgSz} B page · ${qcNote})`
         : `Staged raw local fixture (${nextSnap.wal?.frames.length ?? 0} WAL frames · -shm unmapped) · Click Simulate Power Cut to run walIndexRecover()`,
       bannerAlert: !recoverNow || Boolean(nextSnap.wal?.first_invalid_frame) || diag?.quick_check_ok === false,
       recoveredRows: null,

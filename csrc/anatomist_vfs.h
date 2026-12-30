@@ -16,6 +16,9 @@
 #define ANATOMIST_FAULT_SALT_MISMATCH  3u
 #define ANATOMIST_FAULT_ZERO_PAGE      4u
 
+/* Distinct positive code when Phase 2 swapped the arena but post-swap SQLite recovery failed. */
+#define ANATOMIST_IMPORT_RECOVERY_FAILED 200
+
 #define ANATOMIST_MAX_CONNS       6
 #define ANATOMIST_MAX_HANDLES     32
 #define ANATOMIST_MAX_TEMP_FILES  4
@@ -99,6 +102,7 @@ typedef struct AnatomistArena {
 
   uint8_t last_import_active;
   uint8_t last_import_recovered;
+  char    last_import_recovery_error[256];
   int     quick_check_ran;
   int     quick_check_ok;
   char    quick_check_msg[256];
@@ -166,6 +170,7 @@ int      anatomist_c_load_arena(const uint8_t *db_data, uint32_t db_len,
                                 uint8_t recover_now);
 int      anatomist_c_quick_check_status(int *out_ok, const char **out_msg, size_t *out_len);
 void     anatomist_c_import_flags(uint8_t *out_active, uint8_t *out_recovered);
+const char *anatomist_c_import_recovery_error(size_t *out_len);
 
 uint32_t anatomist_c_arena_len(uint8_t file_kind);
 int      anatomist_c_arena_read(uint8_t file_kind, uint32_t offset, uint8_t *dst, uint32_t len);

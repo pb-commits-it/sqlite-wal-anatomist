@@ -9,7 +9,7 @@
 use crate::engine::{
     arena_len, arena_read_into, checkpoint, checkpoint_on, close_conn, corrupt_byte, exec_sql,
     frame_checksum_diff, import_arena, init_engine, inject_fault, simulate_power_cut, snapshot,
-    truncate_wal, CheckpointMode, FaultKind, MAX_CONNS,
+    truncate_wal, CheckpointMode, FaultKind, ImportOutcome, MAX_CONNS,
 };
 use crate::ArenaFile;
 use std::alloc::{alloc_zeroed, dealloc, Layout};
@@ -21,6 +21,8 @@ const ERR_INVALID_ARG: i32 = -1;
 const ERR_EXEC: i32 = -2;
 const ERR_BUSY: i32 = 5;
 const ERR_LOCKED: i32 = 6;
+/// Distinct positive return code when Phase 2 swapped the arena but post-swap SQLite recovery failed.
+const ERR_IMPORT_RECOVERY_FAILED: i32 = 200;
 
 thread_local! {
     static SNAPSHOT_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
@@ -264,10 +266,10 @@ pub unsafe extern "C" fn anatomist_import_arena(
     };
     let res = import_arena(db_slice, wal_slice, recover_now != 0);
     refresh_snapshot();
-    if res.is_ok() {
-        0
-    } else {
-        ERR_EXEC
+    match res {
+        Ok(ImportOutcome::Loaded) => 0,
+        Ok(ImportOutcome::RecoveryFailed) => ERR_IMPORT_RECOVERY_FAILED,
+        Err(_) => ERR_EXEC,
     }
 }
 

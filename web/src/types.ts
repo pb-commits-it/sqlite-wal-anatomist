@@ -284,6 +284,7 @@ export interface ImportDiagnostics {
   recovered: boolean;
   quick_check_ok: boolean | null;
   quick_check_message: string | null;
+  recovery_error: string | null;
   warnings: string[];
 }
 

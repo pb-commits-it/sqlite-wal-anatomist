@@ -316,6 +316,26 @@ assert.equal(importArenaPair(rtDb, rtWal, true), 0, "paired .db+.wal import must
 assert.equal(execSql(0, "SELECT note FROM rt WHERE id = 1;"), 0);
 assert.deepEqual(readSnapshot().last_query.rows, [["in-wal"]]);
 
+// CR1: Damaged .db that passes Phase 1 header checks swaps arena, returns 200 (IMPORT_RECOVERY_FAILED),
+// sets recovered=false, records recovery_error, and clears stale prior last_checkpoint.
+const damagedDb = rtDb.slice();
+damagedDb[21] = 0;
+damagedDb[22] = 0;
+damagedDb[23] = 0;
+assert.equal(ex.anatomist_checkpoint_on(5, 0), 0, "populate prior last_checkpoint");
+assert.ok(readSnapshot().last_checkpoint !== null);
+assert.equal(
+  importArenaPair(damagedDb, new Uint8Array(0), true),
+  200,
+  "CR1: post-swap recovery failure must return distinct code 200 (not -2 pre-swap rejection)"
+);
+const sDamaged = readSnapshot();
+assert.equal(sDamaged.main_db_len, damagedDb.length, "arena was swapped to damaged fixture");
+assert.equal(sDamaged.wal_len, 0, "WAL arena was replaced with 0 B");
+assert.equal(sDamaged.last_checkpoint, null, "stale prior last_checkpoint must be cleared on swap");
+assert.equal(sDamaged.import_diagnostics.recovered, false, "recovered must be false when recovery fails");
+assert.match(sDamaged.import_diagnostics.recovery_error || "", /not a database/i);
+
 // Test 8 (R5 + F6): Near-4 MiB main.db + near-4 MiB -wal double-import stress test
 assert.equal(ex.anatomist_init(4096), 0);
 assert.equal(execSql(0, "CREATE TABLE stress(id INTEGER PRIMARY KEY, payload BLOB NOT NULL);"), 0);

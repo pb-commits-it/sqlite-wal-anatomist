@@ -40,10 +40,10 @@ Recorded on Linux x86_64 (`AMD Ryzen 7 9700X 8-Core Processor`, 16 threads, Node
 
 | Artifact | Measured Size | Budget / Notes |
 |---|---:|---|
-| Standalone `.wasm` (`dist/wal_anatomist.wasm`, `wasm-opt -Oz`) | **746,839 B (729.3 KiB)** | `< 1.1 MB` budget applies here (`856,935 B` before `wasm-opt`; `> 353 KiB` headroom) |
-| Embedded JS WASM module (`web/dist/wal-wasm.js`, uncompressed base64) | **995,921 B (972.6 KiB)** | Base64 expansion (~1.33x) to keep CSP `connect-src 'none'` |
-| Embedded JS WASM module transfer (gzip -9 / brotli -11) | **431.0 KiB gzip / 362.3 KiB brotli** | `441,379 B` gzip · `370,997 B` brotli |
-| Application JS (`web/dist/app.js`) | **65,424 B (63.9 KiB)** | `19,492 B` gzipped (`19.0 KiB`) |
+| Standalone `.wasm` (`dist/wal_anatomist.wasm`, `wasm-opt -Oz`) | **747,536 B (730.0 KiB)** | `< 1.1 MB` budget applies here (`857,829 B` before `wasm-opt`; `> 344 KiB` headroom) |
+| Embedded JS WASM module (`web/dist/wal-wasm.js`, uncompressed base64) | **996,849 B (973.5 KiB)** | Base64 expansion (~1.33x) to keep CSP `connect-src 'none'` |
+| Embedded JS WASM module transfer (gzip -9 / brotli -11) | **430.8 KiB gzip / 361.8 KiB brotli** | `441,105 B` gzip · `370,477 B` brotli |
+| Application JS (`web/dist/app.js`) | **66,574 B (65.0 KiB)** | `19,787 B` gzipped (`19.3 KiB`) |
 | Stylesheet (`web/dist/styles.css`) + HTML (`web/dist/index.html`) | **19,905 B + 19,126 B** | Local offline `.woff2` fonts: `159.9 KiB` (`163,736 B`) across 8 weights |
 
 ### Runtime CPU Latency, Memory Headroom & Verification Gates
@@ -79,7 +79,7 @@ Requirements: Rust `1.85.0` (`wasm32-wasip1`, `rustfmt`, `clippy`), `cc`, `ar`, 
 ./scripts/verify.sh --offline
 ```
 
-- `./scripts/verify.sh` verifies the pinned SQLite `3.49.2` amalgamation SHA-256, runs `cargo fmt --check`, `cargo clippy -D warnings`, native Rust workspace tests (31 tests), builds the `<1.1 MB` WASM bundle and offline web bundle, verifies font provenance, OFL notices, SVG XML metadata, offline scripts, and README parity (`tools/test_assets_and_docs.mjs` T1–T9), and runs headless Node WASM tests (including the sequential `4 MiB + 4 MiB` stress test), Chrome DOM + interactive scenario/fixture tests, and the 48-tab + 12-scenario CDP + `axe-core` + SVG headroom suite.
+- `./scripts/verify.sh` verifies the pinned SQLite `3.49.2` amalgamation SHA-256, runs `cargo fmt --check`, `cargo clippy -D warnings`, native Rust workspace tests (32 tests), builds the `<1.1 MB` WASM bundle and offline web bundle, verifies font provenance, OFL notices, SVG XML metadata, offline scripts, and README parity (`tools/test_assets_and_docs.mjs` T1–T9), and runs headless Node WASM tests (including the sequential `4 MiB + 4 MiB` stress test), Chrome DOM + interactive scenario/fixture tests, and the 48-tab + 12-scenario CDP + `axe-core` + SVG headroom suite.
 - `./scripts/verify.sh --offline` (or `ANATOMIST_OFFLINE=1`) forbids all `curl` fetches, runs Cargo with `--offline --locked`, verifies pre-seeded `.toolchain/{sqlite3,wasi-sdk,binaryen}` artifacts against pinned SHA-256 digests, and uses existing `web/node_modules` matching `web/package-lock.json` (failing fast if any required cache artifact is missing).
 - `./scripts/security.sh` installs SHA-256-pinned scanners and runs `gitleaks dir`, `gitleaks git`, `cargo-audit`, and `npm audit --audit-level=high` on `web/`. Note that `./scripts/security.sh` requires network access by design to fetch RustSec and npm advisory databases (while `gitleaks dir` / `gitleaks git` work completely offline once `.toolchain/bin/gitleaks` is seeded).
 - Bare `cargo test` / `cargo clippy` invocations require the SHA-256-verified SQLite `3.49.2` amalgamation first via `./scripts/install_toolchain.sh sqlite` (or `ANATOMIST_SQLITE_DIR=/path/to/sqlite3`). Optional environment overrides: `CARGO_TARGET_DIR` (external Rust target directory), `ANATOMIST_SQLITE_DIR`, `ANATOMIST_WASI_SDK`, `ANATOMIST_BINARYEN_DIR`, `ANATOMIST_OFFLINE=1`, `CHROME_BIN` (Chrome/Chromium binary path), and `CHROME_LOCK_FILE` (lock file for serialized headless Chrome runs).
