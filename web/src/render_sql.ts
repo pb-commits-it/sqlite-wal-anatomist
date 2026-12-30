@@ -15,6 +15,11 @@ export function renderSqlAndScrubber(snap: EngineSnapshot, scrubIndex: number): 
   const stepDetailEl = document.getElementById("vfs-step-detail");
   const eventListEl = document.getElementById("vfs-event-list");
 
+  const exportWalBtn = document.getElementById("btn-export-wal") as HTMLButtonElement | null;
+  if (exportWalBtn) {
+    exportWalBtn.disabled = snap.wal_len === 0;
+  }
+
   if (statusEl) {
     const a = snap.conn_in_tx[0] ? "in-tx" : "idle";
     const pinned = snap.isolation.readers

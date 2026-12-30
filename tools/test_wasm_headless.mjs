@@ -267,6 +267,95 @@ assert.equal(lockedCkpt.frames_available, false);
 assert.equal(lockedCkpt.log_frames, -1);
 assert.equal(lockedCkpt.checkpointed_frames, -1);
 
+// Test 7: Round-trip export + anatomist_import_arena (both .db + .wal AND .db-only with wal_ptr=0, wal_len=0)
+function readArenaAll(file) {
+  const len = ex.anatomist_arena_len(file) >>> 0;
+  if (len === 0) return new Uint8Array(0);
+  const ptr = ex.anatomist_alloc(len);
+  assert.ok(ptr !== 0, `anatomist_alloc(${len}) returned null`);
+  const rc = ex.anatomist_arena_read(file, 0, ptr, len);
+  const copy = bytes().slice(ptr, ptr + len);
+  ex.anatomist_dealloc(ptr, len);
+  assert.equal(rc, 0, `arena_read(${file}) failed rc=${rc}`);
+  return copy;
+}
+
+function importArenaPair(dbBuf, walBuf, recoverNow) {
+  const dbPtr = ex.anatomist_alloc(dbBuf.length);
+  assert.ok(dbPtr !== 0, `alloc db ${dbBuf.length} failed`);
+  bytes().set(dbBuf, dbPtr);
+  let walPtr = 0;
+  if (walBuf.length > 0) {
+    walPtr = ex.anatomist_alloc(walBuf.length);
+    assert.ok(walPtr !== 0, `alloc wal ${walBuf.length} failed`);
+    bytes().set(walBuf, walPtr);
+  }
+  try {
+    return ex.anatomist_import_arena(dbPtr, dbBuf.length, walPtr, walBuf.length, recoverNow ? 1 : 0);
+  } finally {
+    if (walPtr !== 0) ex.anatomist_dealloc(walPtr, walBuf.length);
+    ex.anatomist_dealloc(dbPtr, dbBuf.length);
+  }
+}
+
+assert.equal(ex.anatomist_init(4096), 0);
+assert.equal(execSql(0, "CREATE TABLE rt(id INTEGER PRIMARY KEY, note TEXT);"), 0);
+assert.equal(ex.anatomist_checkpoint_on(5, 3), 0);
+assert.equal(execSql(0, "BEGIN; INSERT INTO rt VALUES (1, 'in-wal'); COMMIT;"), 0);
+const rtDb = readArenaAll(0);
+const rtWal = readArenaAll(1);
+assert.ok(rtDb.length >= 4096 && rtWal.length > 32);
+
+// .db-only import with wal_ptr = 0, wal_len = 0 (proves zero null-slice UB in Rust WASM ABI!)
+assert.equal(importArenaPair(rtDb, new Uint8Array(0), true), 0, "db-only import with null/0 WAL must succeed");
+assert.equal(execSql(0, "SELECT count(*) FROM rt;"), 0);
+assert.deepEqual(readSnapshot().last_query.rows, [["0"]]);
+
+// Paired .db + .wal import with recovery
+assert.equal(importArenaPair(rtDb, rtWal, true), 0, "paired .db+.wal import must succeed");
+assert.equal(execSql(0, "SELECT note FROM rt WHERE id = 1;"), 0);
+assert.deepEqual(readSnapshot().last_query.rows, [["in-wal"]]);
+
+// Test 8 (R5 + F6): Near-4 MiB main.db + near-4 MiB -wal double-import stress test
+assert.equal(ex.anatomist_init(4096), 0);
+assert.equal(execSql(0, "CREATE TABLE stress(id INTEGER PRIMARY KEY, payload BLOB NOT NULL);"), 0);
+assert.equal(ex.anatomist_checkpoint_on(5, 3), 0);
+assert.equal(
+  execSql(
+    0,
+    "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 1000) " +
+    "INSERT INTO stress SELECT n, zeroblob(3900) FROM c;"
+  ),
+  0,
+  "seed 1000 x 3900 B rows (~4 MiB main.db)"
+);
+assert.equal(ex.anatomist_checkpoint_on(5, 3), 0, "checkpoint 4 MiB table to main.db");
+assert.equal(
+  execSql(0, "UPDATE stress SET payload = CAST(printf('%.*c', 3900, 'X') AS BLOB) WHERE id <= 995;"),
+  0,
+  "dirty ~995 pages (~4 MiB -wal)"
+);
+const bigDb = readArenaAll(0);
+const bigWal = readArenaAll(1);
+assert.ok(bigDb.length >= 3_900_000 && bigDb.length <= 4_194_304, `expected ~4 MiB db, got ${bigDb.length}`);
+assert.ok(bigWal.length >= 3_900_000 && bigWal.length <= 4_194_304, `expected ~4 MiB wal, got ${bigWal.length}`);
+
+// F6: Assert rc == 0 on BOTH sequential imports with no WASM trap, and log high-water byteLength.
+let highWaterBytes = ex.memory.buffer.byteLength;
+const imp1Rc = importArenaPair(bigDb, bigWal, true);
+highWaterBytes = Math.max(highWaterBytes, ex.memory.buffer.byteLength);
+assert.equal(imp1Rc, 0, `First 4+4 MiB import must return rc=0 without trapping (got ${imp1Rc})`);
+
+const imp2Rc = importArenaPair(bigDb, bigWal, true);
+highWaterBytes = Math.max(highWaterBytes, ex.memory.buffer.byteLength);
+assert.equal(imp2Rc, 0, `Second sequential 4+4 MiB import over live 4+4 MiB arena must return rc=0 without trapping (got ${imp2Rc})`);
+assert.ok(highWaterBytes <= 67_108_864, `Linear memory high-water ${highWaterBytes} exceeded 64 MiB`);
+
+assert.equal(execSql(0, "SELECT count(*) FROM stress;"), 0);
+const sStress = readSnapshot();
+assert.deepEqual(sStress.last_query.rows, [["1000"]]);
+assert.equal(sStress.import_diagnostics.quick_check_ok, true);
+
 console.log(JSON.stringify({
   ok: true,
   wasmBytes: wasmBytes.length,
@@ -276,5 +365,15 @@ console.log(JSON.stringify({
   multiReaderSlotSharingVerified: true,
   faultDiffVerified: true,
   fourModeCheckpointVerified: true,
+  stress4Plus4MiB: {
+    dbBytes: bigDb.length,
+    walBytes: bigWal.length,
+    imp1Rc,
+    imp2Rc,
+    highWaterBytes,
+    highWaterMiB: Number((highWaterBytes / (1024 * 1024)).toFixed(2)),
+    recoveredRows: 1000,
+    quickCheckOk: sStress.import_diagnostics.quick_check_ok,
+  },
   walLenAfterRelease: ex.anatomist_arena_len(1),
 }, null, 2));

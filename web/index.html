@@ -74,7 +74,7 @@
       <section id="drawers" class="drawer-section" aria-label="Deep inspection drawers">
         <div class="drawer-tabs" role="tablist" aria-label="Inspection views">
           <button id="tab-hex" class="tab-btn" role="tab" aria-selected="true" aria-controls="panel-hex" type="button" tabindex="0">1. Synchronized Hex Loupe</button>
-          <button id="tab-btree" class="tab-btn" role="tab" aria-selected="false" aria-controls="panel-btree" type="button" tabindex="-1">2. Main DB 4 KB B-Tree</button>
+          <button id="tab-btree" class="tab-btn" role="tab" aria-selected="false" aria-controls="panel-btree" type="button" tabindex="-1">2. Main DB B-Tree</button>
           <button id="tab-shm" class="tab-btn" role="tab" aria-selected="false" aria-controls="panel-shm" type="button" tabindex="-1">3. SHM &amp; Checkpoint Diff</button>
           <button id="tab-sql" class="tab-btn" role="tab" aria-selected="false" aria-controls="panel-sql" type="button" tabindex="-1">4. SQL &amp; VFS Scrubber</button>
         </div>
@@ -119,11 +119,11 @@
         <div id="panel-btree" class="drawer-panel" role="tabpanel" aria-labelledby="tab-btree" hidden>
           <div class="panel-card">
             <div class="panel-head">
-              <h2>4 KB Main DB Page &amp; Cell Layout</h2>
+              <h2>Main DB Page &amp; Cell Layout</h2>
               <div id="btree-page-nav" class="tool-group"></div>
             </div>
             <p id="btree-page-meta" class="mono small-muted"></p>
-            <div id="btree-byte-bar" class="btree-bar" role="img" aria-label="Proportional 4 KB B-tree page byte map"></div>
+            <div id="btree-byte-bar" class="btree-bar" role="img" aria-label="Proportional Main DB B-tree page byte map"></div>
             <div id="btree-bar-legend" class="btree-legend"></div>
             <div class="table-scroll" role="region" tabindex="0" aria-label="Decoded B-tree cells table">
               <table class="data-table">
@@ -208,38 +208,65 @@
           </div>
         </div>
 
-        <div id="panel-sql" class="drawer-panel drawer-grid" role="tabpanel" aria-labelledby="tab-sql" hidden>
-          <div class="panel-card">
+        <div id="panel-sql" class="drawer-panel" role="tabpanel" aria-labelledby="tab-sql" hidden>
+          <div id="fixture-io-bar" class="panel-card fixture-io-card">
             <div class="panel-head">
-              <h2>Multi-Connection SQL Console</h2>
-              <span id="conn-status" class="mono small-muted">Conn A: idle · Conn B: idle</span>
+              <h2>Local Fixture Export &amp; Import (Zero Network)</h2>
+              <span class="mono small-muted">Up to 4 MiB per file · 12 MiB .walbundle.json · File.arrayBuffer() + Blob</span>
             </div>
-            <div class="sql-toolbar">
-              <label class="sr-only" for="sql-conn-select">SQLite connection slot</label>
-              <select id="sql-conn-select" class="select-ctrl" aria-label="Connection slot">
-                <option value="0">Conn A (Writer · slot 0)</option>
-                <option value="1">Reader 1 (R1 · slot 1)</option>
-                <option value="2">Reader 2 (R2 · slot 2)</option>
-                <option value="3">Reader 3 (R3 · slot 3)</option>
-                <option value="4">Reader 4 (R4 · slot 4)</option>
-                <option value="5">Reader 5 / Checkpointer (R5 · slot 5)</option>
-              </select>
-              <button id="btn-exec-sql" class="btn btn-primary" type="button">Execute SQL</button>
+            <div class="tool-bar">
+              <div class="tool-group" role="group" aria-label="Local fixture export">
+                <button id="btn-export-db" class="btn btn-sm" type="button">Export main.db</button>
+                <button id="btn-export-wal" class="btn btn-sm" type="button">Export -wal</button>
+                <button id="btn-export-bundle" class="btn btn-sm" type="button">Export Pair (.walbundle.json)</button>
+              </div>
+              <div class="tool-group" role="group" aria-label="Local fixture import">
+                <input id="input-import-db" type="file" accept=".db,.sqlite,.sqlite3" hidden>
+                <button id="btn-pick-db" class="btn btn-sm" type="button">Pick main.db…</button>
+                <input id="input-import-wal" type="file" accept=".wal,.db-wal" hidden>
+                <button id="btn-pick-wal" class="btn btn-sm" type="button">Pick -wal…</button>
+                <input id="input-import-bundle" type="file" accept=".json,.walbundle.json" hidden>
+                <button id="btn-pick-bundle" class="btn btn-sm" type="button">Pick .walbundle.json…</button>
+                <button id="btn-import-stage" class="btn btn-sm" type="button">Stage Raw (Pre-Recovery)</button>
+                <button id="btn-import-recover" class="btn btn-primary btn-sm" type="button">Import &amp; Run walIndexRecover()</button>
+              </div>
             </div>
-            <label class="sr-only" for="sql-input">SQL statement</label>
-            <textarea id="sql-input" class="sql-input mono" rows="3" maxlength="65536" spellcheck="false">SELECT id, account, amount FROM ledger ORDER BY id;</textarea>
-            <div id="sql-result" class="sql-result" aria-live="polite"></div>
+            <div id="fixture-io-status" class="step-detail mono" aria-live="polite">Export the live arena to inspect with host sqlite3, or load a local .db + .wal crash fixture (files never leave your browser).</div>
           </div>
 
-          <div class="panel-card">
-            <div class="panel-head">
-              <h2>VFS Syscall Timeline Scrubber</h2>
-              <span class="mono small-muted">xOpen · xWrite · xSync · xShmLock</span>
+          <div class="drawer-grid">
+            <div class="panel-card">
+              <div class="panel-head">
+                <h2>Multi-Connection SQL Console</h2>
+                <span id="conn-status" class="mono small-muted">Conn A: idle · Pinned readers: none</span>
+              </div>
+              <div class="sql-toolbar">
+                <label class="sr-only" for="sql-conn-select">SQLite connection slot</label>
+                <select id="sql-conn-select" class="select-ctrl" aria-label="Connection slot">
+                  <option value="0">Conn A (Writer · slot 0)</option>
+                  <option value="1">Reader 1 (R1 · slot 1)</option>
+                  <option value="2">Reader 2 (R2 · slot 2)</option>
+                  <option value="3">Reader 3 (R3 · slot 3)</option>
+                  <option value="4">Reader 4 (R4 · slot 4)</option>
+                  <option value="5">Reader 5 / Checkpointer (R5 · slot 5)</option>
+                </select>
+                <button id="btn-exec-sql" class="btn btn-primary" type="button">Execute SQL</button>
+              </div>
+              <label class="sr-only" for="sql-input">SQL statement</label>
+              <textarea id="sql-input" class="sql-input mono" rows="3" maxlength="65536" spellcheck="false">SELECT id, account, amount FROM ledger ORDER BY id;</textarea>
+              <div id="sql-result" class="sql-result" aria-live="polite"></div>
             </div>
-            <label class="scrubber-label mono" for="vfs-scrubber">Scrub recorded VFS calls</label>
-            <input id="vfs-scrubber" class="scrubber" type="range" min="0" max="0" value="0">
-            <div id="vfs-step-detail" class="step-detail mono"></div>
-            <ol id="vfs-event-list" class="vfs-list" tabindex="0" aria-label="Recorded VFS syscalls"></ol>
+
+            <div class="panel-card">
+              <div class="panel-head">
+                <h2>VFS Syscall Timeline Scrubber</h2>
+                <span class="mono small-muted">xOpen · xWrite · xSync · xShmLock</span>
+              </div>
+              <label class="scrubber-label mono" for="vfs-scrubber">Scrub recorded VFS calls</label>
+              <input id="vfs-scrubber" class="scrubber" type="range" min="0" max="0" value="0">
+              <div id="vfs-step-detail" class="step-detail mono"></div>
+              <ol id="vfs-event-list" class="vfs-list" tabindex="0" aria-label="Recorded VFS syscalls"></ol>
+            </div>
           </div>
         </div>
       </section>

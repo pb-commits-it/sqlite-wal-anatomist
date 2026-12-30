@@ -274,6 +274,19 @@ export interface CheckpointResult {
 
 export type CkptPresetId = "mid-pin" | "tip-pin" | "active-writer" | "idle-clean";
 
+export interface ImportDiagnostics {
+  page_size: number;
+  main_db_len: number;
+  wal_len: number;
+  db_write_version: number;
+  db_read_version: number;
+  wal_mode_header: boolean;
+  recovered: boolean;
+  quick_check_ok: boolean | null;
+  quick_check_message: string | null;
+  warnings: string[];
+}
+
 export interface EngineSnapshot {
   main_db_len: number;
   wal_len: number;
@@ -287,6 +300,7 @@ export interface EngineSnapshot {
   shm: ShmDecoded | null;
   shm_locks: ShmLockSnapshot;
   isolation: SnapshotIsolationSummary;
+  import_diagnostics: ImportDiagnostics | null;
   vfs_events: VfsEvent[];
   last_query: QueryResult;
   last_checkpoint: CheckpointResult | null;

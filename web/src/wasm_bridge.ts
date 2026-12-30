@@ -16,6 +16,7 @@ interface WasmExports {
   anatomist_frame_diff_len(): number;
   anatomist_truncate_wal(newLen: number): number;
   anatomist_simulate_power_cut(dropTailFrames: number): number;
+  anatomist_import_arena(dbPtr: number, dbLen: number, walPtr: number, walLen: number, recoverNow: number): number;
   anatomist_snapshot_json_ptr(): number;
   anatomist_snapshot_json_len(): number;
   anatomist_arena_len(file: number): number;
@@ -36,7 +37,7 @@ declare global {
   }
 }
 
-function decodeBase64(b64: string): Uint8Array {
+export function decodeBase64(b64: string): Uint8Array {
   const fromB64 = (Uint8Array as unknown as { fromBase64?: (s: string) => Uint8Array }).fromBase64;
   if (typeof fromB64 === "function") {
     return fromB64(b64);
@@ -47,6 +48,27 @@ function decodeBase64(b64: string): Uint8Array {
     out[i] = bin.charCodeAt(i);
   }
   return out;
+}
+
+/**
+ * R6: Chunked base64 encoder safe for 4 MiB buffers (never spreads full array into String.fromCharCode).
+ */
+export function encodeBase64Chunked(bytes: Uint8Array): string {
+  const toB64 = (bytes as unknown as { toBase64?: () => string }).toBase64;
+  if (typeof toB64 === "function") {
+    return toB64.call(bytes);
+  }
+  const CHUNK = 32768;
+  const parts: string[] = [];
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    const slice = bytes.subarray(i, Math.min(bytes.length, i + CHUNK));
+    let s = "";
+    for (let j = 0; j < slice.length; j++) {
+      s += String.fromCharCode(slice[j]);
+    }
+    parts.push(s);
+  }
+  return btoa(parts.join(""));
 }
 
 export class WalEngine {
@@ -192,6 +214,38 @@ export class WalEngine {
 
   simulatePowerCut(dropTailFrames = 0): number {
     return this.ex.anatomist_simulate_power_cut(dropTailFrames);
+  }
+
+  exportArena(file: ArenaFile): Uint8Array {
+    const len = this.arenaLen(file);
+    if (len === 0) return new Uint8Array(0);
+    return this.readArenaSlice(file, 0, len);
+  }
+
+  importArena(dbBytes: Uint8Array, walBytes: Uint8Array, recoverNow: boolean): number {
+    if (dbBytes.length < 100 || dbBytes.length > 4 * 1024 * 1024) return -1;
+    if (walBytes.length > 4 * 1024 * 1024) return -1;
+    const dbPtr = this.ex.anatomist_alloc(dbBytes.length);
+    if (dbPtr === 0) return -1;
+    let walPtr = 0;
+    try {
+      this.memU8().set(dbBytes, dbPtr);
+      if (walBytes.length > 0) {
+        walPtr = this.ex.anatomist_alloc(walBytes.length);
+        if (walPtr === 0) return -1;
+        this.memU8().set(walBytes, walPtr);
+      }
+      return this.ex.anatomist_import_arena(
+        dbPtr,
+        dbBytes.length,
+        walPtr,
+        walBytes.length,
+        recoverNow ? 1 : 0
+      );
+    } finally {
+      if (walPtr !== 0) this.ex.anatomist_dealloc(walPtr, walBytes.length);
+      this.ex.anatomist_dealloc(dbPtr, dbBytes.length);
+    }
   }
 
   arenaLen(file: ArenaFile): number {

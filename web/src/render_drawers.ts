@@ -34,10 +34,11 @@ export function renderLiveSpecCard(snap: EngineSnapshot, meta: WasmBundleMeta): 
     "Live arena bytes",
     `main.db ${snap.main_db_len.toLocaleString()} B · -wal ${snap.wal_len.toLocaleString()} B · -shm ${snap.shm_len.toLocaleString()} B`
   );
+  const pgSz = snap.db_header?.page_size ?? snap.wal?.header.page_size ?? 4096;
   addSpecRow(
     specBox,
     "Page / Frame geometry",
-    "4,096 B page · 32 B WAL header · 4,120 B frame · 136 B SHM header"
+    `${pgSz.toLocaleString()} B page · 32 B WAL header · ${(24 + pgSz).toLocaleString()} B frame · 136 B SHM header`
   );
   addSpecRow(
     specBox,

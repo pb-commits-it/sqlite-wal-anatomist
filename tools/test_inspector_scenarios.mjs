@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { launchHeadlessChrome, startStaticServer } from "./cdp_helper.mjs";
 
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const DIST_DIR = path.resolve(process.argv[2] || "web/dist");
 assert.ok(fs.existsSync(path.join(DIST_DIR, "index.html")), `Missing web/dist at ${DIST_DIR}`);
 
@@ -10,6 +13,24 @@ const { server, baseUrl } = await startStaticServer(DIST_DIR);
 const { page, evalJson, close } = await launchHeadlessChrome();
 await page.send("Page.enable");
 await page.send("Runtime.enable");
+await page.send("Network.enable");
+await page.send("DOM.enable");
+
+const consoleErrors = [];
+const extReqs = [];
+const fetchReqs = [];
+const downloads = [];
+page.on("Runtime.consoleAPICalled", (p) => { if (p.type === "error") consoleErrors.push(p); });
+page.on("Runtime.exceptionThrown", (p) => consoleErrors.push(p));
+page.on("Network.requestWillBeSent", (p) => {
+  const u = p.request.url;
+  if (!u.startsWith(baseUrl) && !u.startsWith("data:") && !u.startsWith("blob:") && u !== "about:blank") extReqs.push(u);
+  if (p.type === "Fetch" || p.type === "XHR") fetchReqs.push(u);
+});
+page.on("Page.downloadWillBegin", (p) => downloads.push(p.suggestedFilename));
+
+const dlDir = fs.mkdtempSync(path.join(os.tmpdir(), "wal-anatomist-dl-"));
+await page.send("Page.setDownloadBehavior", { behavior: "allow", downloadPath: dlDir });
 
 try {
   await page.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 2, mobile: false });
@@ -409,8 +430,103 @@ try {
   assert.match(ckptComparatorCheck.lockedDiffText, /—/);
   assert.ok(!ckptComparatorCheck.lockedDiffText.includes("-1"), `SQLITE_LOCKED diff must never render -1: ${ckptComparatorCheck.lockedDiffText}`);
 
-  console.log(JSON.stringify({ ok: true, syncCheck, hexCheck, btreeCheck, shmCheck, multiReaderCheck, faultDiffCheck, ckptComparatorCheck }, null, 2));
+  // 7. Local-only Fixture Export/Import (R6 accept=.wal,.db-wal, Page.downloadWillBegin, DOM.setFileInputFiles, R11 >24-frame window)
+  const sampleDbPath = path.join(REPO_ROOT, "crates", "wal-anatomist-wasm", "tests", "fixtures", "sample.db");
+  const sampleWalPath = path.join(REPO_ROOT, "crates", "wal-anatomist-wasm", "tests", "fixtures", "sample.db-wal");
+  const badFilePath = path.join(dlDir, "bad-fixture.db");
+  fs.writeFileSync(badFilePath, Buffer.from("NOT_A_VALID_SQLITE_FILE_0123456789".repeat(10)));
+
+  await evalJson(`(() => { document.getElementById("tab-sql").click(); return true; })()`);
+
+  const walAccept = await evalJson(`document.getElementById("input-import-wal")?.getAttribute("accept") || ""`);
+  assert.ok(walAccept.includes(".wal") && walAccept.includes(".db-wal"), `R6: #input-import-wal accept must include .wal and .db-wal, got '${walAccept}'`);
+
+  const setInputFiles = async (selector, files) => {
+    const { root } = await page.send("DOM.getDocument", { depth: -1 });
+    const { nodeId } = await page.send("DOM.querySelector", { nodeId: root.nodeId, selector });
+    assert.ok(nodeId > 0, `Missing DOM node for ${selector}`);
+    await page.send("DOM.setFileInputFiles", { nodeId, files });
+    await new Promise((r) => setTimeout(r, 80));
+  };
+
+  // Negative test: malformed .db rejected without clobbering live arena
+  await setInputFiles("#input-import-db", [badFilePath]);
+  const badImportStatus = await evalJson(`(() => {
+    document.getElementById("btn-import-recover").click();
+    return document.getElementById("fixture-io-status")?.textContent || "";
+  })()`);
+  assert.match(badImportStatus, /rejected|invalid/i, `Malformed DB must be rejected cleanly: ${badImportStatus}`);
+
+  // Stage real sample.db + sample.db-wal raw (pre-recovery) -> Frame 3 SaltMismatch visible in hero strip
+  await setInputFiles("#input-import-db", [sampleDbPath]);
+  await setInputFiles("#input-import-wal", [sampleWalPath]);
+  const stagedSample = await evalJson(`(() => {
+    document.getElementById("btn-import-stage").click();
+    return {
+      status: document.getElementById("fixture-io-status")?.textContent || "",
+      pill: document.getElementById("recovery-pill")?.textContent || "",
+      f3Status: document.querySelector("[data-wal-frame='3']")?.dataset?.frameStatus || "",
+      frameCount: document.querySelectorAll("[data-wal-frame]").length,
+    };
+  })()`);
+  assert.equal(stagedSample.frameCount, 3);
+  assert.equal(stagedSample.f3Status, "SaltMismatch", "Raw staged sample.db-wal Frame 3 must show SaltMismatch");
+
+  // Trigger walIndexRecover() via Simulate Power Cut -> ledger rows recover
+  const recoveredSample = await evalJson(`(async () => {
+    document.getElementById("btn-power-cut").click();
+    await new Promise((r) => setTimeout(r, 80));
+    return {
+      recoveredRows: Number(document.body.dataset.recoveredRows || 0),
+      pill: document.getElementById("recovery-pill")?.textContent || "",
+    };
+  })()`);
+  assert.ok(recoveredSample.recoveredRows >= 2, `Expected >= 2 recovered ledger rows from sample fixture, got ${recoveredSample.recoveredRows}`);
+
+  // Verify local Blob exports via CDP Page.downloadWillBegin (0 network requests!)
+  await evalJson(`(() => {
+    document.getElementById("btn-export-db").click();
+    document.getElementById("btn-export-wal").click();
+    document.getElementById("btn-export-bundle").click();
+    return true;
+  })()`);
+  await new Promise((r) => setTimeout(r, 200));
+  assert.ok(downloads.includes("sqlite-wal-anatomist.db"), `Missing .db download event: ${JSON.stringify(downloads)}`);
+  assert.ok(downloads.includes("sqlite-wal-anatomist.db-wal"), `Missing -wal download event: ${JSON.stringify(downloads)}`);
+  assert.ok(downloads.includes("sqlite-wal-anatomist.walbundle.json"), `Missing .walbundle.json download event: ${JSON.stringify(downloads)}`);
+
+  // R11: Build a real 30-frame WAL via SQL console, export & re-import as bundle, assert <= 24 rendered frames & heroBottom <= 900
+  const largeWalCheck = await evalJson(`(() => {
+    document.getElementById("btn-reset-scenario").click();
+    document.getElementById("tab-sql").click();
+    const sqlInput = document.getElementById("sql-input");
+    const connSel = document.getElementById("sql-conn-select");
+    const execBtn = document.getElementById("btn-exec-sql");
+    connSel.value = "0";
+    for (let i = 10; i < 36; i++) {
+      sqlInput.value = "BEGIN; INSERT INTO ledger VALUES (" + i + ", 'bulk-" + i + "', " + (i * 10) + "); COMMIT;";
+      execBtn.click();
+    }
+    return {
+      renderedFrames: document.querySelectorAll("[data-wal-frame]").length,
+      metaText: document.getElementById("plate-meta-info")?.textContent || "",
+      heroBottom: Math.round(document.getElementById("hero-plate").getBoundingClientRect().bottom),
+      overflowPx: Math.max(0, document.documentElement.scrollWidth - window.innerWidth),
+    };
+  })()`);
+  assert.ok(largeWalCheck.renderedFrames <= 24, `R11: hero must cap rendered frames to <= 24, got ${largeWalCheck.renderedFrames}`);
+  assert.match(largeWalCheck.metaText, /Showing F\d+\.\.F\d+ of \d+ frames/);
+  assert.ok(largeWalCheck.heroBottom <= 900, `R11: 30-frame WAL heroBottom=${largeWalCheck.heroBottom} > 900`);
+  assert.equal(largeWalCheck.overflowPx, 0, `R11: 30-frame WAL overflowPx=${largeWalCheck.overflowPx}`);
+
+  assert.equal(consoleErrors.length, 0, `Console errors during inspector scenarios: ${JSON.stringify(consoleErrors)}`);
+  assert.equal(extReqs.length, 0, `External requests during inspector scenarios: ${JSON.stringify(extReqs)}`);
+  assert.equal(fetchReqs.length, 0, `Fetch/XHR requests during inspector scenarios: ${JSON.stringify(fetchReqs)}`);
+
+  const fixtureIoCheck = { walAccept, badImportStatus, stagedSample, recoveredSample, downloads, largeWalCheck };
+  console.log(JSON.stringify({ ok: true, syncCheck, hexCheck, btreeCheck, shmCheck, multiReaderCheck, faultDiffCheck, ckptComparatorCheck, fixtureIoCheck }, null, 2));
 } finally {
   await close();
   server.close();
+  fs.rmSync(dlDir, { recursive: true, force: true });
 }

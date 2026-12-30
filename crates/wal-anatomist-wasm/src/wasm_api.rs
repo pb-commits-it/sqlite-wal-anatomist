@@ -8,8 +8,8 @@
 
 use crate::engine::{
     arena_len, arena_read_into, checkpoint, checkpoint_on, close_conn, corrupt_byte, exec_sql,
-    frame_checksum_diff, init_engine, inject_fault, simulate_power_cut, snapshot, truncate_wal,
-    CheckpointMode, FaultKind, MAX_CONNS,
+    frame_checksum_diff, import_arena, init_engine, inject_fault, simulate_power_cut, snapshot,
+    truncate_wal, CheckpointMode, FaultKind, MAX_CONNS,
 };
 use crate::ArenaFile;
 use std::alloc::{alloc_zeroed, dealloc, Layout};
@@ -219,6 +219,50 @@ pub extern "C" fn anatomist_truncate_wal(new_len: u32) -> i32 {
 #[no_mangle]
 pub extern "C" fn anatomist_simulate_power_cut(drop_tail_frames: u32) -> i32 {
     let res = simulate_power_cut(drop_tail_frames);
+    refresh_snapshot();
+    if res.is_ok() {
+        0
+    } else {
+        ERR_EXEC
+    }
+}
+
+/// # Safety
+/// `db_ptr` must point to `db_len` readable bytes; when `wal_len > 0`, `wal_ptr` must point
+/// to `wal_len` readable bytes. `(null, 0)` is safely mapped to `&[]` with zero UB (R5).
+#[no_mangle]
+pub unsafe extern "C" fn anatomist_import_arena(
+    db_ptr: *const u8,
+    db_len: usize,
+    wal_ptr: *const u8,
+    wal_len: usize,
+    recover_now: u8,
+) -> i32 {
+    if db_ptr.is_null() || !(100..=MAX_ALLOC_BYTES).contains(&db_len) {
+        return ERR_INVALID_ARG;
+    }
+    if wal_len > MAX_ALLOC_BYTES || (wal_len > 0 && wal_ptr.is_null()) {
+        return ERR_INVALID_ARG;
+    }
+    // Release old snapshot/diff buffers before Phase 1 staging to stay inside <= 64 MiB budget.
+    SNAPSHOT_BUF.with(|buf| {
+        let mut b = buf.borrow_mut();
+        b.clear();
+        b.shrink_to_fit();
+    });
+    DIFF_BUF.with(|buf| {
+        let mut b = buf.borrow_mut();
+        b.clear();
+        b.shrink_to_fit();
+    });
+
+    let db_slice: &[u8] = unsafe { std::slice::from_raw_parts(db_ptr, db_len) };
+    let wal_slice: &[u8] = if wal_len == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(wal_ptr, wal_len) }
+    };
+    let res = import_arena(db_slice, wal_slice, recover_now != 0);
     refresh_snapshot();
     if res.is_ok() {
         0

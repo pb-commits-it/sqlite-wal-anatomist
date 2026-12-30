@@ -97,6 +97,12 @@ typedef struct AnatomistArena {
   int                ckpt_active;
   AnatomistCkptStats last_ckpt_stats;
 
+  uint8_t last_import_active;
+  uint8_t last_import_recovered;
+  int     quick_check_ran;
+  int     quick_check_ok;
+  char    quick_check_msg[256];
+
   AnatomistVfsEvent events[ANATOMIST_MAX_EVENTS];
   uint32_t          event_total;
   uint32_t          event_count;
@@ -155,6 +161,11 @@ int      anatomist_c_inject_fault(uint8_t fault_kind, uint32_t frame_index_1base
                                   uint32_t param1, uint32_t param2);
 int      anatomist_c_truncate_wal(uint32_t new_len);
 int      anatomist_c_power_cut(uint32_t drop_unsynced_tail_frames);
+int      anatomist_c_load_arena(const uint8_t *db_data, uint32_t db_len,
+                                const uint8_t *wal_data, uint32_t wal_len,
+                                uint8_t recover_now);
+int      anatomist_c_quick_check_status(int *out_ok, const char **out_msg, size_t *out_len);
+void     anatomist_c_import_flags(uint8_t *out_active, uint8_t *out_recovered);
 
 uint32_t anatomist_c_arena_len(uint8_t file_kind);
 int      anatomist_c_arena_read(uint8_t file_kind, uint32_t offset, uint8_t *dst, uint32_t len);

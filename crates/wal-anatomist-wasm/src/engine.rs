@@ -64,6 +64,19 @@ extern "C" {
     ) -> i32;
     fn anatomist_c_truncate_wal(new_len: u32) -> i32;
     fn anatomist_c_power_cut(drop_unsynced_tail_frames: u32) -> i32;
+    fn anatomist_c_load_arena(
+        db_data: *const u8,
+        db_len: u32,
+        wal_data: *const u8,
+        wal_len: u32,
+        recover_now: u8,
+    ) -> i32;
+    fn anatomist_c_quick_check_status(
+        out_ok: *mut i32,
+        out_msg: *mut *const u8,
+        out_len: *mut usize,
+    ) -> i32;
+    fn anatomist_c_import_flags(out_active: *mut u8, out_recovered: *mut u8);
     fn anatomist_c_arena_len(file_kind: u8) -> u32;
     fn anatomist_c_arena_read(file_kind: u8, offset: u32, dst: *mut u8, len: u32) -> i32;
     fn anatomist_c_event_count() -> u32;
@@ -215,6 +228,20 @@ pub struct SnapshotIsolationSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportDiagnostics {
+    pub page_size: u32,
+    pub main_db_len: usize,
+    pub wal_len: usize,
+    pub db_write_version: u8,
+    pub db_read_version: u8,
+    pub wal_mode_header: bool,
+    pub recovered: bool,
+    pub quick_check_ok: Option<bool>,
+    pub quick_check_message: Option<String>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EngineSnapshot {
     pub main_db_len: usize,
     pub wal_len: usize,
@@ -228,6 +255,7 @@ pub struct EngineSnapshot {
     pub shm: Option<ShmDecoded>,
     pub shm_locks: ShmLockSnapshot,
     pub isolation: SnapshotIsolationSummary,
+    pub import_diagnostics: Option<ImportDiagnostics>,
     pub vfs_events: Vec<VfsEvent>,
     pub last_query: QueryResult,
     pub last_checkpoint: Option<CheckpointResult>,
@@ -453,6 +481,32 @@ pub fn simulate_power_cut(drop_unsynced_tail_frames: u32) -> Result<(), String> 
     }
 }
 
+pub fn import_arena(db_bytes: &[u8], wal_bytes: &[u8], recover_now: bool) -> Result<(), String> {
+    let db_len = u32::try_from(db_bytes.len()).map_err(|_| "main.db exceeds u32".to_string())?;
+    let wal_len = u32::try_from(wal_bytes.len()).map_err(|_| "-wal exceeds u32".to_string())?;
+    clear_wal_baseline();
+    let wal_ptr = if wal_bytes.is_empty() {
+        std::ptr::null()
+    } else {
+        wal_bytes.as_ptr()
+    };
+    let rc = unsafe {
+        anatomist_c_load_arena(
+            db_bytes.as_ptr(),
+            db_len,
+            wal_ptr,
+            wal_len,
+            u8::from(recover_now),
+        )
+    };
+    if rc == SQLITE_OK {
+        *LAST_CKPT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        Ok(())
+    } else {
+        Err(format!("import_arena failed ({rc}): {}", c_last_error()))
+    }
+}
+
 pub fn memory_used() -> i64 {
     unsafe { anatomist_c_memory_used() }
 }
@@ -474,58 +528,78 @@ pub fn arena_read_into(file: ArenaFile, offset: u32, dst: &mut [u8]) -> Result<(
     }
 }
 
-pub fn read_arena(file: ArenaFile) -> Vec<u8> {
-    let len = arena_len(file);
+pub fn try_read_arena(file: ArenaFile) -> Result<Vec<u8>, String> {
+    let len = arena_len(file) as usize;
     if len == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let mut buf = vec![0u8; len as usize];
-    if arena_read_into(file, 0, &mut buf).is_err() {
-        return Vec::new();
-    }
-    buf
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len)
+        .map_err(|_| format!("out of linear memory reading arena ({len} B)"))?;
+    buf.resize(len, 0);
+    arena_read_into(file, 0, &mut buf)?;
+    Ok(buf)
+}
+
+pub fn read_arena(file: ArenaFile) -> Vec<u8> {
+    try_read_arena(file).unwrap_or_default()
 }
 
 pub fn snapshot() -> Result<EngineSnapshot, String> {
-    let main_bytes = read_arena(ArenaFile::MainDb);
-    let wal_bytes = read_arena(ArenaFile::Wal);
-    let shm_bytes = read_arena(ArenaFile::Shm);
-
-    let db_header = decode_db_header(&main_bytes).ok();
-    let mut btree_pages = Vec::new();
-    if let Some(ref hdr) = db_header {
-        let total_pages = (main_bytes.len() / hdr.page_size as usize).min(16);
-        for pg in 1..=total_pages {
-            if let Ok(decoded) = decode_btree_page_in_image(
-                &main_bytes,
-                pg as u32,
-                hdr.page_size,
-                hdr.reserved_space,
-            ) {
-                btree_pages.push(decoded);
+    // R5: Read and decode each arena file sequentially, dropping each buffer before reading
+    // the next, cutting peak snapshot scratch memory from 8+ MiB to <= 4 MiB.
+    let (main_db_len, db_header, btree_pages) = {
+        let main_bytes = try_read_arena(ArenaFile::MainDb)?;
+        let len = main_bytes.len();
+        let db_header = decode_db_header(&main_bytes).ok();
+        let mut btree_pages = Vec::new();
+        if let Some(ref hdr) = db_header {
+            let total_pages = (len / hdr.page_size as usize).min(16);
+            for pg in 1..=total_pages {
+                if let Ok(decoded) = decode_btree_page_in_image(
+                    &main_bytes,
+                    pg as u32,
+                    hdr.page_size,
+                    hdr.reserved_space,
+                ) {
+                    btree_pages.push(decoded);
+                }
             }
         }
-    }
-    let wal = decode_wal(&wal_bytes).ok();
-    let (wal_diff, break_frame_diff) = {
-        let base_guard = WAL_BASELINE.lock().unwrap_or_else(|e| e.into_inner());
-        let base = base_guard.as_deref();
-        let wdiff = base.and_then(|b| {
-            let d = diff_wal_bytes(b, &wal_bytes);
-            if d.changed_bytes > 0 {
-                Some(d)
-            } else {
-                None
-            }
-        });
-        let bdiff = wal
-            .as_ref()
-            .and_then(|w| w.first_invalid_frame)
-            .filter(|&idx| idx >= 1)
-            .and_then(|idx| compute_frame_checksum_diff(&wal_bytes, idx, base));
-        (wdiff, bdiff)
+        (len, db_header, btree_pages)
     };
-    let shm = decode_shm(&shm_bytes).ok();
+
+    let (wal_len, wal, wal_diff, break_frame_diff) = {
+        let wal_bytes = try_read_arena(ArenaFile::Wal)?;
+        let len = wal_bytes.len();
+        let wal = decode_wal(&wal_bytes).ok();
+        let (wal_diff, break_frame_diff) = {
+            let base_guard = WAL_BASELINE.lock().unwrap_or_else(|e| e.into_inner());
+            let base = base_guard.as_deref();
+            let wdiff = base.and_then(|b| {
+                let d = diff_wal_bytes(b, &wal_bytes);
+                if d.changed_bytes > 0 {
+                    Some(d)
+                } else {
+                    None
+                }
+            });
+            let bdiff = wal
+                .as_ref()
+                .and_then(|w| w.first_invalid_frame)
+                .filter(|&idx| idx >= 1)
+                .and_then(|idx| compute_frame_checksum_diff(&wal_bytes, idx, base));
+            (wdiff, bdiff)
+        };
+        (len, wal, wal_diff, break_frame_diff)
+    };
+
+    let (shm_len, shm) = {
+        let shm_bytes = try_read_arena(ArenaFile::Shm)?;
+        let len = shm_bytes.len();
+        let shm = decode_shm(&shm_bytes).ok();
+        (len, shm)
+    };
 
     let mut shared = [0u32; SQLITE_SHM_NLOCK];
     let mut excl = [-1i8; SQLITE_SHM_NLOCK];
@@ -630,10 +704,10 @@ pub fn snapshot() -> Result<EngineSnapshot, String> {
     let any_blocks_truncate = read_mark_slots
         .iter()
         .any(|s| s.blocks_truncate || s.blocks_truncate_indirect);
-    let wal_unreclaimable_bytes = if wal_bytes.is_empty() || !any_blocks_truncate {
+    let wal_unreclaimable_bytes = if wal_len == 0 || !any_blocks_truncate {
         0
     } else {
-        wal_bytes.len()
+        wal_len
     };
 
     let conn_in_tx: [bool; MAX_CONNS] =
@@ -703,10 +777,81 @@ pub fn snapshot() -> Result<EngineSnapshot, String> {
     let err_str = c_last_error();
     let last_extended_rc = unsafe { anatomist_c_last_extended_rc() };
 
+    let mut import_active = 0u8;
+    let mut import_recovered = 0u8;
+    unsafe { anatomist_c_import_flags(&mut import_active, &mut import_recovered) };
+    let import_diagnostics = if import_active != 0 {
+        let mut qc_ok_raw = 0i32;
+        let mut qc_msg_ptr: *const u8 = std::ptr::null();
+        let mut qc_msg_len = 0usize;
+        let qc_ran = unsafe {
+            anatomist_c_quick_check_status(&mut qc_ok_raw, &mut qc_msg_ptr, &mut qc_msg_len)
+        } != 0;
+        let (quick_check_ok, quick_check_message) = if qc_ran {
+            let msg = if !qc_msg_ptr.is_null() && qc_msg_len > 0 {
+                let slice = unsafe { std::slice::from_raw_parts(qc_msg_ptr, qc_msg_len) };
+                Some(String::from_utf8_lossy(slice).into_owned())
+            } else {
+                None
+            };
+            (Some(qc_ok_raw != 0), msg)
+        } else {
+            (None, None)
+        };
+        let (db_pg, wv, rv) = db_header
+            .as_ref()
+            .map(|h| (h.page_size, h.write_version, h.read_version))
+            .unwrap_or((page_size as u32, 0, 0));
+        let wal_mode_header = wv == 2 && rv == 2;
+        let mut warnings = Vec::new();
+        if !wal_mode_header {
+            warnings.push(format!(
+                "main.db header is not WAL mode (write_version={wv}, read_version={rv})"
+            ));
+        }
+        if let Some(ref w) = wal {
+            if w.header.page_size != db_pg {
+                warnings.push(format!(
+                    "WAL header page_size ({}) differs from main.db page_size ({db_pg})",
+                    w.header.page_size
+                ));
+            }
+            if let Some(bad) = w.first_invalid_frame {
+                warnings.push(format!(
+                    "WAL contains invalid/stale frame starting at Frame {bad}"
+                ));
+            }
+        } else if wal_len > 0 {
+            warnings.push(
+                "Imported -wal could not be decoded as a valid SQLite WAL header".to_string(),
+            );
+        }
+        if quick_check_ok == Some(false) {
+            warnings.push(format!(
+                "PRAGMA quick_check(1) reported issue: {}",
+                quick_check_message.as_deref().unwrap_or("unknown")
+            ));
+        }
+        Some(ImportDiagnostics {
+            page_size: db_pg,
+            main_db_len,
+            wal_len,
+            db_write_version: wv,
+            db_read_version: rv,
+            wal_mode_header,
+            recovered: import_recovered != 0,
+            quick_check_ok,
+            quick_check_message,
+            warnings,
+        })
+    } else {
+        None
+    };
+
     Ok(EngineSnapshot {
-        main_db_len: main_bytes.len(),
-        wal_len: wal_bytes.len(),
-        shm_len: shm_bytes.len(),
+        main_db_len,
+        wal_len,
+        shm_len,
         conn_in_tx,
         db_header,
         btree_pages,
@@ -721,6 +866,7 @@ pub fn snapshot() -> Result<EngineSnapshot, String> {
             excl_conn_slot,
         },
         isolation,
+        import_diagnostics,
         vfs_events,
         last_query: c_last_query()?,
         last_checkpoint: LAST_CKPT.lock().unwrap_or_else(|e| e.into_inner()).clone(),

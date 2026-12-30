@@ -2,7 +2,7 @@ import { HexLoupeState } from "./render_hex";
 import { CheckpointComparisonReport, CheckpointDiffEntry, CheckpointMatrixRow } from "./render_shm";
 import { executePowerCutRecovery, ScenarioRunState } from "./scenarios";
 import { ArenaFile, CheckpointMode, CheckpointResult, CkptPresetId, EngineSnapshot, FaultKind, ScenarioId } from "./types";
-import { WalEngine } from "./wasm_bridge";
+import { decodeBase64, encodeBase64Chunked, WalEngine } from "./wasm_bridge";
 
 export interface ControllerCtx {
   engine: WalEngine;
@@ -589,4 +589,204 @@ export function bindControls(ctx: ControllerCtx): void {
 
   const scrubber = document.getElementById("vfs-scrubber") as HTMLInputElement | null;
   scrubber?.addEventListener("input", () => ctx.renderScrubOnly(Number(scrubber.value) || 0));
+
+  // Commit 5: Local-only .db / -wal / .walbundle.json export & import (0 network requests, R6).
+  const MAX_RAW_FILE_BYTES = 4 * 1024 * 1024;
+  const MAX_BUNDLE_JSON_BYTES = 12 * 1024 * 1024;
+  let stagedDbBytes: Uint8Array | null = null;
+  let stagedWalBytes: Uint8Array | null = null;
+  let stagedDbName = "";
+  let stagedWalName = "";
+
+  const ioStatusEl = document.getElementById("fixture-io-status");
+  const setIoStatus = (msg: string, alert = false) => {
+    if (!ioStatusEl) return;
+    ioStatusEl.className = "step-detail mono" + (alert ? " alert-detail" : "");
+    ioStatusEl.textContent = msg;
+  };
+
+  const triggerLocalDownload = (data: BlobPart, mime: string, filename: string) => {
+    const blob = new Blob([data], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.append(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  document.getElementById("btn-export-db")?.addEventListener("click", () => {
+    const bytes = engine.exportArena(ArenaFile.MainDb);
+    if (bytes.length === 0) {
+      setIoStatus("main.db arena is empty (0 B).", true);
+      return;
+    }
+    triggerLocalDownload(bytes.slice().buffer, "application/vnd.sqlite3", "sqlite-wal-anatomist.db");
+    setIoStatus(`Exported sqlite-wal-anatomist.db (${bytes.length.toLocaleString()} B) locally via Blob.`);
+  });
+
+  document.getElementById("btn-export-wal")?.addEventListener("click", () => {
+    const bytes = engine.exportArena(ArenaFile.Wal);
+    if (bytes.length === 0) {
+      setIoStatus("-wal arena is empty (0 B).", true);
+      return;
+    }
+    triggerLocalDownload(bytes.slice().buffer, "application/octet-stream", "sqlite-wal-anatomist.db-wal");
+    setIoStatus(`Exported sqlite-wal-anatomist.db-wal (${bytes.length.toLocaleString()} B) locally via Blob.`);
+  });
+
+  document.getElementById("btn-export-bundle")?.addEventListener("click", () => {
+    const dbBytes = engine.exportArena(ArenaFile.MainDb);
+    const walBytes = engine.exportArena(ArenaFile.Wal);
+    if (dbBytes.length === 0) {
+      setIoStatus("Cannot export bundle: main.db is empty.", true);
+      return;
+    }
+    const snap = ctx.getState().snapshot;
+    const bundle = {
+      schema: "sqlite-wal-anatomist/fixture-v1",
+      page_size: snap.db_header?.page_size ?? 4096,
+      main_db_b64: encodeBase64Chunked(dbBytes),
+      wal_b64: encodeBase64Chunked(walBytes),
+    };
+    const json = JSON.stringify(bundle);
+    triggerLocalDownload(json, "application/json", "sqlite-wal-anatomist.walbundle.json");
+    setIoStatus(
+      `Exported sqlite-wal-anatomist.walbundle.json (${json.length.toLocaleString()} B JSON · ` +
+      `db=${dbBytes.length.toLocaleString()} B, wal=${walBytes.length.toLocaleString()} B).`
+    );
+  });
+
+  const dbInput = document.getElementById("input-import-db") as HTMLInputElement | null;
+  const walInput = document.getElementById("input-import-wal") as HTMLInputElement | null;
+  const bundleInput = document.getElementById("input-import-bundle") as HTMLInputElement | null;
+
+  document.getElementById("btn-pick-db")?.addEventListener("click", () => dbInput?.click());
+  document.getElementById("btn-pick-wal")?.addEventListener("click", () => walInput?.click());
+  document.getElementById("btn-pick-bundle")?.addEventListener("click", () => bundleInput?.click());
+
+  dbInput?.addEventListener("change", async () => {
+    const file = dbInput.files?.[0];
+    if (!file) return;
+    if (file.size > MAX_RAW_FILE_BYTES) {
+      setIoStatus(`Rejected ${file.name}: ${file.size.toLocaleString()} B exceeds 4 MiB main.db limit.`, true);
+      return;
+    }
+    stagedDbBytes = new Uint8Array(await file.arrayBuffer());
+    stagedDbName = file.name;
+    setIoStatus(
+      `Selected main.db: ${file.name} (${stagedDbBytes.length.toLocaleString()} B)` +
+      (stagedWalBytes ? ` + ${stagedWalName} (${stagedWalBytes.length.toLocaleString()} B)` : " · optional -wal not selected") +
+      " — click Stage Raw or Import & Recover."
+    );
+  });
+
+  walInput?.addEventListener("change", async () => {
+    const file = walInput.files?.[0];
+    if (!file) return;
+    if (file.size > MAX_RAW_FILE_BYTES) {
+      setIoStatus(`Rejected ${file.name}: ${file.size.toLocaleString()} B exceeds 4 MiB -wal limit.`, true);
+      return;
+    }
+    stagedWalBytes = new Uint8Array(await file.arrayBuffer());
+    stagedWalName = file.name;
+    setIoStatus(
+      (stagedDbBytes ? `Selected ${stagedDbName} (${stagedDbBytes.length.toLocaleString()} B) + ` : "Selected ") +
+      `-wal: ${file.name} (${stagedWalBytes.length.toLocaleString()} B) — click Stage Raw or Import & Recover.`
+    );
+  });
+
+  bundleInput?.addEventListener("change", async () => {
+    const file = bundleInput.files?.[0];
+    if (!file) return;
+    if (file.size > MAX_BUNDLE_JSON_BYTES) {
+      setIoStatus(`Rejected ${file.name}: ${file.size.toLocaleString()} B exceeds 12 MiB bundle limit.`, true);
+      return;
+    }
+    try {
+      const parsed = JSON.parse(await file.text()) as {
+        schema?: string;
+        main_db_b64?: string;
+        wal_b64?: string;
+      };
+      if (parsed.schema !== "sqlite-wal-anatomist/fixture-v1" || typeof parsed.main_db_b64 !== "string") {
+        setIoStatus(`Rejected ${file.name}: invalid fixture bundle schema.`, true);
+        return;
+      }
+      const dbRaw = decodeBase64(parsed.main_db_b64);
+      const walRaw = parsed.wal_b64 ? decodeBase64(parsed.wal_b64) : new Uint8Array(0);
+      if (dbRaw.length > MAX_RAW_FILE_BYTES || walRaw.length > MAX_RAW_FILE_BYTES) {
+        setIoStatus(`Rejected ${file.name}: decoded main.db or -wal exceeds 4 MiB arena cap.`, true);
+        return;
+      }
+      stagedDbBytes = dbRaw;
+      stagedWalBytes = walRaw;
+      stagedDbName = `${file.name}#main.db`;
+      stagedWalName = walRaw.length > 0 ? `${file.name}#-wal` : "";
+      setIoStatus(
+        `Loaded bundle ${file.name}: main.db=${dbRaw.length.toLocaleString()} B, -wal=${walRaw.length.toLocaleString()} B — click Stage Raw or Import & Recover.`
+      );
+    } catch (err) {
+      setIoStatus(`Rejected ${file.name}: ${err instanceof Error ? err.message : String(err)}`, true);
+    }
+  });
+
+  const executeFixtureImport = (recoverNow: boolean) => {
+    if (!stagedDbBytes) {
+      setIoStatus("Pick a local main.db (or .walbundle.json) first.", true);
+      return;
+    }
+    const walBytes = stagedWalBytes ?? new Uint8Array(0);
+    const rc = engine.importArena(stagedDbBytes, walBytes, recoverNow);
+    const nextSnap = engine.snapshot();
+    if (rc !== 0) {
+      setIoStatus(
+        `Import rejected (prior arena preserved): ${nextSnap.last_error ?? `rc=${rc}`}`,
+        true
+      );
+      return;
+    }
+    hex.undoStack = [];
+    hex.stagedWalOffset = null;
+    hex.dbWriteUnlocked = false;
+    hex.arena = nextSnap.wal_len > 0 ? ArenaFile.Wal : ArenaFile.MainDb;
+    const focusIdx = nextSnap.wal?.first_invalid_frame ?? 1;
+    const focusFrame = nextSnap.wal?.frames.find((x) => x.index === focusIdx);
+    hex.windowStart = focusFrame ? focusFrame.file_offset : 0;
+    hex.activeSpanField = focusFrame ? `f${focusFrame.index}.cksum` : "wal.magic";
+    hex.note = `Imported local fixture ${stagedDbName}`;
+    ctx.setLastDiff(null);
+    ctx.setComparison(null);
+
+    const diag = nextSnap.import_diagnostics;
+    const qcNote =
+      diag?.quick_check_ok === true
+        ? "quick_check=ok"
+        : diag?.quick_check_ok === false
+          ? `quick_check=FAIL (${diag.quick_check_message ?? "error"})`
+          : "pre-recovery raw";
+    const warnNote = diag && diag.warnings.length > 0 ? ` · ${diag.warnings.join("; ")}` : "";
+    const statusText =
+      `Imported ${stagedDbName} (${diag?.page_size ?? 4096} B pages · db=${nextSnap.main_db_len.toLocaleString()} B · ` +
+      `wal=${nextSnap.wal_len.toLocaleString()} B · ${qcNote})${warnNote}`;
+    setIoStatus(statusText, Boolean(diag && (diag.quick_check_ok === false || !recoverNow && nextSnap.wal?.first_invalid_frame)));
+    ctx.setState({
+      ...ctx.getState(),
+      banner: recoverNow
+        ? `Imported & recovered local fixture (${diag?.page_size ?? 4096} B page · ${qcNote})`
+        : `Staged raw local fixture (${nextSnap.wal?.frames.length ?? 0} WAL frames · -shm unmapped) · Click Simulate Power Cut to run walIndexRecover()`,
+      bannerAlert: !recoverNow || Boolean(nextSnap.wal?.first_invalid_frame) || diag?.quick_check_ok === false,
+      recoveredRows: null,
+      readerObservedRows: {},
+      snapshot: nextSnap,
+    });
+    ctx.setSelectedFrame(focusFrame ? focusFrame.index : 1);
+    ctx.setScrubIndex(Math.max(0, nextSnap.vfs_events.length - 1));
+    ctx.renderAll();
+  };
+
+  document.getElementById("btn-import-stage")?.addEventListener("click", () => executeFixtureImport(false));
+  document.getElementById("btn-import-recover")?.addEventListener("click", () => executeFixtureImport(true));
 }

@@ -38,7 +38,11 @@ int anatomist_open_conn(uint8_t slot) {
 
   g_internal_setup = 1;
   char *errmsg = NULL;
-  rc = sqlite3_exec(db, "PRAGMA wal_autocheckpoint = 0; PRAGMA synchronous = FULL;", NULL, NULL, &errmsg);
+  rc = sqlite3_exec(
+    db,
+    "PRAGMA wal_autocheckpoint = 0; PRAGMA synchronous = FULL; PRAGMA cell_size_check = ON;",
+    NULL, NULL, &errmsg
+  );
   g_internal_setup = 0;
   if (rc != SQLITE_OK) {
     anatomist_set_error(errmsg ? errmsg : sqlite3_errmsg(db));
@@ -72,19 +76,7 @@ static void close_all_conns(void) {
 
 static int g_sqlite_configured = 0;
 
-int anatomist_c_init(uint32_t page_size) {
-  if (page_size < 512u || page_size > 65536u || (page_size & (page_size - 1u)) != 0u) {
-    anatomist_set_error("invalid page size");
-    return SQLITE_MISUSE;
-  }
-  g_arena.in_power_cut = 1;
-  close_all_conns();
-  g_arena.in_power_cut = 0;
-
-  anatomist_arena_reset(page_size);
-  anatomist_query_reset();
-  anatomist_set_error(NULL);
-
+static int ensure_sqlite_initialized(void) {
   if (!g_sqlite_configured) {
     int cfg_rc = sqlite3_config(SQLITE_CONFIG_MEMSTATUS, 1);
     if (cfg_rc != SQLITE_OK && cfg_rc != SQLITE_MISUSE) {
@@ -94,11 +86,76 @@ int anatomist_c_init(uint32_t page_size) {
     g_sqlite_configured = 1;
   }
   int rc = sqlite3_initialize();
-  if (rc != SQLITE_OK) { anatomist_set_error("sqlite3_initialize failed"); return rc; }
+  if (rc != SQLITE_OK) {
+    anatomist_set_error("sqlite3_initialize failed");
+    return rc;
+  }
   sqlite3_soft_heap_limit64(16LL * 1024LL * 1024LL);
   sqlite3_hard_heap_limit64(32LL * 1024LL * 1024LL);
   rc = anatomist_register_vfs();
-  if (rc != SQLITE_OK) { anatomist_set_error("vfs registration failed"); return rc; }
+  if (rc != SQLITE_OK) {
+    anatomist_set_error("vfs registration failed");
+    return rc;
+  }
+  return SQLITE_OK;
+}
+
+static int qc_progress_cb(void *ctx) {
+  uint32_t *steps = (uint32_t *)ctx;
+  *steps += 1000u;
+  return (*steps > ANATOMIST_PROGRESS_LIMIT) ? 1 : 0;
+}
+
+static int qc_exec_cb(void *ctx, int ncols, char **vals, char **names) {
+  (void)ctx;
+  (void)names;
+  if (ncols > 0 && vals && vals[0]) {
+    strncpy(g_arena.quick_check_msg, vals[0], sizeof(g_arena.quick_check_msg) - 1u);
+    g_arena.quick_check_msg[sizeof(g_arena.quick_check_msg) - 1u] = '\0';
+    g_arena.quick_check_ok = (strcmp(vals[0], "ok") == 0) ? 1 : 0;
+  }
+  return 0;
+}
+
+static void run_quick_check_on_conn0(void) {
+  g_arena.quick_check_ran = 1;
+  g_arena.quick_check_ok = 0;
+  g_arena.quick_check_msg[0] = '\0';
+  if (!g_conns[0]) {
+    return;
+  }
+  g_arena.active_conn_slot = 0;
+  uint32_t steps = 0u;
+  sqlite3_progress_handler(g_conns[0], 1000, qc_progress_cb, &steps);
+  char *errmsg = NULL;
+  int rc = sqlite3_exec(g_conns[0], "PRAGMA quick_check(1);", qc_exec_cb, NULL, &errmsg);
+  sqlite3_progress_handler(g_conns[0], 0, NULL, NULL);
+  if (rc != SQLITE_OK) {
+    g_arena.quick_check_ok = 0;
+    const char *m = errmsg ? errmsg : sqlite3_errmsg(g_conns[0]);
+    if (m) {
+      strncpy(g_arena.quick_check_msg, m, sizeof(g_arena.quick_check_msg) - 1u);
+      g_arena.quick_check_msg[sizeof(g_arena.quick_check_msg) - 1u] = '\0';
+    }
+  }
+  sqlite3_free(errmsg);
+}
+
+int anatomist_c_init(uint32_t page_size) {
+  if (page_size < 512u || page_size > 65536u || (page_size & (page_size - 1u)) != 0u) {
+    anatomist_set_error("invalid page size");
+    return SQLITE_MISUSE;
+  }
+  int rc = ensure_sqlite_initialized();
+  if (rc != SQLITE_OK) return rc;
+
+  g_arena.in_power_cut = 1;
+  close_all_conns();
+  g_arena.in_power_cut = 0;
+
+  anatomist_arena_reset(page_size);
+  anatomist_query_reset();
+  anatomist_set_error(NULL);
 
   rc = anatomist_open_conn(0);
   if (rc != SQLITE_OK) return rc;
@@ -424,7 +481,144 @@ int anatomist_c_power_cut(uint32_t drop_tail_frames) {
   anatomist_log_event(ANATOMIST_FILE_WAL, "power_cut", 0, (uint32_t)saved_wal_len, drop_tail_frames, SQLITE_OK);
   rc = anatomist_open_conn(0);
   if (rc != SQLITE_OK) return rc;
-  return anatomist_c_exec_sql(0, "SELECT count(*) FROM sqlite_master;", 35u);
+  rc = anatomist_c_exec_sql(0, "SELECT count(*) FROM sqlite_master;", 35u);
+  if (rc == SQLITE_OK) {
+    /* F5: Run bounded PRAGMA quick_check(1) after power-cut recovery as well. */
+    run_quick_check_on_conn0();
+    if (g_arena.last_import_active) {
+      g_arena.last_import_recovered = 1u;
+    }
+  }
+  return rc;
+}
+
+/* R5: True atomic two-phase local fixture loader.
+ * Phase 1 validates every invariant and pre-allocates work+sync buffers BEFORE closing
+ * existing connections or mutating g_arena, so any error leaves the prior arena intact. */
+int anatomist_c_load_arena(const uint8_t *db_data, uint32_t db_len,
+                           const uint8_t *wal_data, uint32_t wal_len,
+                           uint8_t recover_now) {
+  if (!db_data || db_len < 100u) {
+    anatomist_set_error("main.db must be at least 100 bytes");
+    return SQLITE_MISUSE;
+  }
+  if (db_len > ANATOMIST_MAX_MAIN_BYTES) {
+    anatomist_set_error("main.db exceeds 4 MiB arena limit");
+    return SQLITE_FULL;
+  }
+  if (wal_len > ANATOMIST_MAX_WAL_BYTES) {
+    anatomist_set_error("-wal exceeds 4 MiB arena limit");
+    return SQLITE_FULL;
+  }
+  if (wal_len > 0u && !wal_data) {
+    anatomist_set_error("null -wal pointer with non-zero length");
+    return SQLITE_MISUSE;
+  }
+  if (memcmp(db_data, "SQLite format 3\0", 16) != 0) {
+    anatomist_set_error("invalid SQLite 3 database header magic");
+    return SQLITE_NOTADB;
+  }
+  uint32_t raw_pg = ((uint32_t)db_data[16] << 8) | (uint32_t)db_data[17];
+  uint32_t pg = (raw_pg == 1u) ? 65536u : raw_pg;
+  if (pg < 512u || pg > 65536u || (pg & (pg - 1u)) != 0u) {
+    anatomist_set_error("invalid main.db page_size in header");
+    return SQLITE_CORRUPT;
+  }
+  if (db_len < pg || (db_len % pg) != 0u) {
+    anatomist_set_error("main.db byte length is not a multiple of page_size");
+    return SQLITE_CORRUPT;
+  }
+  if (wal_len >= 12u) {
+    uint32_t wal_magic = anatomist_read_u32_be(wal_data);
+    if (wal_magic == 0x377f0682u || wal_magic == 0x377f0683u) {
+      uint32_t wal_pg = anatomist_read_u32_be(wal_data + 8);
+      if (wal_pg != pg && recover_now != 0u) {
+        anatomist_set_error("WAL page_size does not match main.db page_size");
+        return SQLITE_MISUSE;
+      }
+    }
+  }
+
+  int init_rc = ensure_sqlite_initialized();
+  if (init_rc != SQLITE_OK) {
+    return init_rc;
+  }
+
+  uint8_t *new_db_work = (uint8_t *)malloc(db_len);
+  uint8_t *new_db_sync = (uint8_t *)malloc(db_len);
+  uint8_t *new_wal_work = (wal_len > 0u) ? (uint8_t *)malloc(wal_len) : NULL;
+  uint8_t *new_wal_sync = (wal_len > 0u) ? (uint8_t *)malloc(wal_len) : NULL;
+  if (!new_db_work || !new_db_sync || (wal_len > 0u && (!new_wal_work || !new_wal_sync))) {
+    free(new_db_work);
+    free(new_db_sync);
+    free(new_wal_work);
+    free(new_wal_sync);
+    anatomist_set_error("out of memory staging imported arena");
+    return SQLITE_NOMEM;
+  }
+  memcpy(new_db_work, db_data, db_len);
+  memcpy(new_db_sync, db_data, db_len);
+  if (wal_len > 0u) {
+    memcpy(new_wal_work, wal_data, wal_len);
+    memcpy(new_wal_sync, wal_data, wal_len);
+  }
+
+  /* Phase 2: Infallible commit swap (zero fallible allocations). */
+  g_arena.in_power_cut = 1;
+  close_all_conns();
+  g_arena.in_power_cut = 0;
+
+  anatomist_arena_reset(pg);
+  anatomist_query_reset();
+  anatomist_set_error(NULL);
+
+  g_arena.main_db.work_data = new_db_work;
+  g_arena.main_db.work_len = db_len;
+  g_arena.main_db.work_cap = db_len;
+  g_arena.main_db.sync_data = new_db_sync;
+  g_arena.main_db.sync_len = db_len;
+  g_arena.main_db.sync_cap = db_len;
+  g_arena.main_db.max_bytes = ANATOMIST_MAX_MAIN_BYTES;
+
+  if (wal_len > 0u) {
+    g_arena.wal.work_data = new_wal_work;
+    g_arena.wal.work_len = wal_len;
+    g_arena.wal.work_cap = wal_len;
+    g_arena.wal.sync_data = new_wal_sync;
+    g_arena.wal.sync_len = wal_len;
+    g_arena.wal.sync_cap = wal_len;
+    g_arena.wal.max_bytes = ANATOMIST_MAX_WAL_BYTES;
+  }
+
+  g_arena.last_import_active = 1u;
+  g_arena.last_import_recovered = (recover_now != 0u) ? 1u : 0u;
+  anatomist_log_event(ANATOMIST_FILE_MAIN, "import_arena", db_len, wal_len, (uint32_t)recover_now, SQLITE_OK);
+
+  if (recover_now != 0u) {
+    int rc = anatomist_open_conn(0);
+    if (rc != SQLITE_OK) return rc;
+    run_quick_check_on_conn0();
+    return anatomist_c_exec_sql(0, "SELECT name, type FROM sqlite_master ORDER BY name;", 51u);
+  }
+  return SQLITE_OK;
+}
+
+int anatomist_c_quick_check_status(int *out_ok, const char **out_msg, size_t *out_len) {
+  if (!g_arena.quick_check_ran) {
+    if (out_ok) *out_ok = 0;
+    if (out_msg) *out_msg = NULL;
+    if (out_len) *out_len = 0u;
+    return 0;
+  }
+  if (out_ok) *out_ok = g_arena.quick_check_ok;
+  if (out_msg) *out_msg = g_arena.quick_check_msg;
+  if (out_len) *out_len = strlen(g_arena.quick_check_msg);
+  return 1;
+}
+
+void anatomist_c_import_flags(uint8_t *out_active, uint8_t *out_recovered) {
+  if (out_active) *out_active = g_arena.last_import_active;
+  if (out_recovered) *out_recovered = g_arena.last_import_recovered;
 }
 
 uint32_t anatomist_c_arena_len(uint8_t file_kind) {

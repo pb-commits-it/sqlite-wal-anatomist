@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use wal_anatomist_wasm::engine::{
     checkpoint, checkpoint_on, close_conn, corrupt_byte, exec_sql, frame_checksum_diff,
-    init_engine, inject_fault, memory_used, read_arena, simulate_power_cut, snapshot, truncate_wal,
-    CheckpointMode, FaultKind,
+    import_arena, init_engine, inject_fault, memory_used, read_arena, simulate_power_cut, snapshot,
+    truncate_wal, CheckpointMode, FaultKind,
 };
 use wal_anatomist_wasm::shm::READMARK_NOT_USED;
 use wal_anatomist_wasm::wal::{FrameStatus, WalFileDecoded};
@@ -991,4 +991,154 @@ fn checkpoint_on_connection_with_open_tx_returns_sqlite_locked() {
     assert!(!res.frames_available);
     assert_eq!(res.log_frames, -1);
     assert_eq!(res.checkpointed_frames, -1);
+}
+
+const FIXTURE_SAMPLE_DB: &[u8] = include_bytes!("fixtures/sample.db");
+const FIXTURE_SAMPLE_WAL: &[u8] = include_bytes!("fixtures/sample.db-wal");
+
+#[test]
+fn import_real_sample_db_and_wal_fixture_stage_then_recover() {
+    let _g = lock_engine();
+
+    // Stage raw (recover_now = false): inspect raw 3-frame WAL with Frame 3 SaltMismatch, -shm unmapped.
+    import_arena(FIXTURE_SAMPLE_DB, FIXTURE_SAMPLE_WAL, false).expect("stage raw fixture");
+    let raw_snap = snapshot().expect("raw snapshot");
+    assert_eq!(raw_snap.main_db_len, FIXTURE_SAMPLE_DB.len());
+    assert_eq!(raw_snap.wal_len, FIXTURE_SAMPLE_WAL.len());
+    assert_eq!(
+        raw_snap.shm_len, 0,
+        "-shm must stay unmapped before recovery"
+    );
+    let raw_wal = raw_snap.wal.as_ref().expect("raw WAL decoded");
+    assert_eq!(raw_wal.frames.len(), 3);
+    assert_eq!(raw_wal.frames[2].status, FrameStatus::SaltMismatch);
+    let diag_raw = raw_snap
+        .import_diagnostics
+        .as_ref()
+        .expect("import_diagnostics present");
+    assert_eq!(diag_raw.page_size, 4096);
+    assert!(!diag_raw.recovered);
+    assert_eq!(diag_raw.quick_check_ok, None);
+
+    // R3: opening & closing a connection on raw-imported WAL does not auto-checkpoint or delete -wal.
+    let _ = exec_sql(1, "SELECT 1;");
+    close_conn(1).expect("close slot 1");
+    assert_eq!(
+        read_arena(ArenaFile::Wal).len(),
+        FIXTURE_SAMPLE_WAL.len(),
+        "NO_CKPT_ON_CLOSE must preserve imported -wal on close"
+    );
+
+    // F5: simulate_power_cut(0) runs real walIndexRecover() AND PRAGMA quick_check(1).
+    simulate_power_cut(0).expect("recover staged fixture");
+    let rec_snap = snapshot().expect("post-recovery snapshot");
+    let diag_rec = rec_snap
+        .import_diagnostics
+        .as_ref()
+        .expect("import_diagnostics preserved after recovery");
+    assert!(diag_rec.recovered);
+    assert_eq!(
+        diag_rec.quick_check_ok,
+        Some(true),
+        "F5: quick_check_ok must be Some(true) after simulate_power_cut recovery"
+    );
+
+    // Committed rows from F1..F2 are recovered and stale Frame 3 is ignored.
+    let rows = exec_sql(0, "SELECT id, account FROM ledger ORDER BY id;").expect("query ledger");
+    assert!(
+        rows.rows.len() >= 2,
+        "expected recovered ledger rows, got {:?}",
+        rows.rows
+    );
+}
+
+#[test]
+fn import_db_only_without_wal_handles_empty_slice_cleanly() {
+    let _g = lock_engine();
+    import_arena(FIXTURE_SAMPLE_DB, &[], true).expect("import db-only with empty WAL slice");
+    let snap = snapshot().expect("snapshot");
+    assert_eq!(snap.main_db_len, FIXTURE_SAMPLE_DB.len());
+    assert_eq!(snap.wal_len, 0);
+    let diag = snap.import_diagnostics.as_ref().expect("diagnostics");
+    assert!(diag.recovered);
+    assert_eq!(diag.quick_check_ok, Some(true));
+    let q = exec_sql(0, "SELECT id, account FROM ledger ORDER BY id;").expect("query main.db");
+    assert_eq!(q.rows.len(), 1);
+    assert_eq!(q.rows[0][1], s("treasury"));
+}
+
+#[test]
+fn import_supports_non_4096_page_size_round_trip() {
+    let _g = lock_engine();
+    init_engine(1024).expect("init 1024B engine");
+    exec_sql(
+        0,
+        "CREATE TABLE smallpg (id INTEGER PRIMARY KEY, note TEXT);",
+    )
+    .expect("create");
+    let _ = checkpoint(CheckpointMode::Truncate).expect("ckpt");
+    exec_sql(
+        0,
+        "BEGIN; INSERT INTO smallpg VALUES (1, 'pg1024-ok'); COMMIT;",
+    )
+    .expect("f1");
+    exec_sql(
+        0,
+        "BEGIN; INSERT INTO smallpg VALUES (2, 'pg1024-wal'); COMMIT;",
+    )
+    .expect("f2");
+
+    let db_bytes = read_arena(ArenaFile::MainDb);
+    let wal_bytes = read_arena(ArenaFile::Wal);
+    assert!(wal_bytes.len() > 32);
+
+    // Switch to a fresh 4096 B engine, then re-import the 1024 B pair.
+    init_engine(4096).expect("reset to 4096B");
+    import_arena(&db_bytes, &wal_bytes, true).expect("import 1024B pair");
+    let snap = snapshot().expect("1024B snapshot");
+    assert_eq!(snap.db_header.as_ref().expect("hdr").page_size, 1024);
+    assert_eq!(snap.wal.as_ref().expect("wal").header.page_size, 1024);
+    assert_eq!(
+        snap.import_diagnostics
+            .as_ref()
+            .expect("diag")
+            .quick_check_ok,
+        Some(true)
+    );
+    let q = exec_sql(0, "SELECT id, note FROM smallpg ORDER BY id;").expect("query 1024B");
+    assert_eq!(
+        q.rows,
+        vec![vec![s("1"), s("pg1024-ok")], vec![s("2"), s("pg1024-wal")]]
+    );
+}
+
+#[test]
+fn import_rejects_bad_magic_truncated_and_oversized_without_clobbering() {
+    let _g = lock_engine();
+    init_engine(4096).expect("init live arena");
+    exec_sql(
+        0,
+        "CREATE TABLE guard_tbl (id INTEGER PRIMARY KEY, tag TEXT);",
+    )
+    .expect("create");
+    exec_sql(0, "INSERT INTO guard_tbl VALUES (7, 'still-alive');").expect("seed");
+
+    // Bad magic
+    let mut bad_magic = vec![0u8; 4096];
+    bad_magic[0..16].copy_from_slice(b"NotAnSQLiteFile!");
+    assert!(import_arena(&bad_magic, &[], true).is_err());
+
+    // Truncated (< 100 B)
+    assert!(import_arena(&FIXTURE_SAMPLE_DB[0..64], &[], true).is_err());
+
+    // Misaligned DB size (not a multiple of page_size)
+    assert!(import_arena(&FIXTURE_SAMPLE_DB[0..4100], &[], true).is_err());
+
+    // Oversized (> 4 MiB)
+    let huge = vec![0u8; 4 * 1024 * 1024 + 4096];
+    assert!(import_arena(&huge, &[], true).is_err());
+
+    // Prior live arena must remain 100% intact!
+    let q = exec_sql(0, "SELECT id, tag FROM guard_tbl;").expect("prior arena unharmed");
+    assert_eq!(q.rows, vec![vec![s("7"), s("still-alive")]]);
 }
