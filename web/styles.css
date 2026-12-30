@@ -73,7 +73,7 @@ h2 { font-family: var(--serif); font-weight: 400; font-size: clamp(22px, 2.2vw, 
 
 .strip-scroll-hint { display: none; font-size: 11px; color: var(--cy-ink); margin-bottom: 6px; }
 .wal-strip-scroll { overflow-x: auto; padding-bottom: 4px; scrollbar-gutter: stable; }
-.wal-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); gap: 8px; min-height: 148px; }
+.wal-strip { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(156px, 1fr); gap: 8px; min-height: 148px; }
 .wal-cell { border: 1px solid var(--rule); background: var(--paper); padding: 9px 10px; min-width: 0; min-height: 148px; text-align: left; color: var(--ink); font: inherit; }
 button.wal-cell { cursor: pointer; display: block; width: 100%; }
 button.wal-cell:hover { border-color: var(--ink); }
@@ -89,13 +89,13 @@ button.wal-cell:hover { border-color: var(--ink); }
 .wal-cell.corrupt .cell-flag { color: var(--verm-ink); }
 .wal-cell.unreplayed .cell-flag { color: var(--ink-2); }
 
-.pin-horizon { margin-top: 12px; padding-top: 10px; border-top: 1px dashed var(--rule); display: grid; grid-template-columns: 146px minmax(0, 1fr); gap: 8px; align-items: center; }
+.pin-horizon { margin-top: 12px; padding-top: 10px; border-top: 1px dashed var(--rule); display: grid; grid-template-columns: 168px minmax(0, 1fr); gap: 8px; align-items: center; }
 .pin-label { font-family: var(--mono); font-size: 11px; line-height: 1.35; color: var(--ink-2); }
 .pin-label-main { display: block; font-weight: 600; color: var(--ink); }
 .pin-label-sub { display: block; color: var(--ink-3); }
 .pin-track-scroll { overflow-x: auto; }
-.pin-track { display: grid; grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); gap: 8px; min-height: 54px; }
-.pin-slot { border: 1px solid var(--rule-soft); padding: 7px 9px; min-height: 54px; font-family: var(--mono); font-size: 11px; background: var(--paper); color: var(--ink-2); }
+.pin-track { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(156px, 1fr); gap: 8px; min-height: 54px; }
+.pin-slot { border: 1px solid var(--rule-soft); padding: 7px 9px; height: 54px; min-height: 54px; line-height: 38px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-family: var(--mono); font-size: 11px; background: var(--paper); color: var(--ink-2); }
 .pin-slot.backfilled { background: var(--cy-soft); border-color: var(--cy-ink); color: var(--ink); }
 .pin-slot.pinned { border: 1.5px dashed var(--verm); background: var(--verm-soft); color: var(--verm-ink); font-weight: 600; }
 .pin-slot.broken { border-style: dashed; color: var(--verm-ink); }
@@ -142,6 +142,17 @@ button.wal-cell:hover { border-color: var(--ink); }
 .data-table th, .data-table td { text-align: left; padding: 7px 9px; border-bottom: 1px solid var(--rule-soft); vertical-align: middle; }
 .data-table th { background: var(--paper-lo); color: var(--ink-2); font-family: var(--mono); font-size: 11px; }
 .lock-held { color: var(--verm-ink); font-weight: 600; background: var(--verm-soft); }
+.reader-sim-card { margin-bottom: 16px; }
+.reader-sim-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 10px; }
+.reader-card { border: 1px solid var(--rule); background: var(--paper); padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.reader-card.pinned { border-color: var(--cy-ink); background: var(--cy-soft); }
+.reader-card.shared { border: 1.5px solid var(--verm); background: var(--verm-soft); }
+.reader-card-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 6px; font-size: 12px; }
+.reader-badge { font-size: 11px; color: var(--ink-3); overflow-wrap: anywhere; }
+.reader-badge.active { color: var(--cy-ink); font-weight: 600; }
+.reader-card.shared .reader-badge.active { color: var(--verm-ink); }
+.reader-card-meta { overflow-wrap: anywhere; }
+.reader-card-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 
 .sql-toolbar { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
 .sql-input { width: 100%; min-height: 76px; padding: 10px; border: 1px solid var(--rule); background: var(--paper); color: var(--ink); font-size: 12.5px; resize: vertical; }

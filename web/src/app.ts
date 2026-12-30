@@ -70,7 +70,7 @@ function initTabs(): void {
 
 function initialScenarioFromUrl(): ScenarioId {
   const s = new URLSearchParams(window.location.search).get("scenario");
-  if (s === "reader-pin" || s === "mid-truncate") return s;
+  if (s === "reader-pin" || s === "multi-reader" || s === "mid-truncate") return s;
   return "torn-frame";
 }
 
@@ -161,7 +161,7 @@ async function boot(): Promise<void> {
         renderAll();
       },
     });
-    renderShmInspector(snap, lastDiff);
+    renderShmInspector(snap, lastDiff, state.readerObservedRows);
     scrubIndex = renderSqlAndScrubber(snap, scrubIndex);
     renderLiveSpecCard(snap, engine.meta);
   };

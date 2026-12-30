@@ -6,6 +6,7 @@ interface WasmExports {
   anatomist_dealloc(ptr: number, len: number): void;
   anatomist_init(pageSize: number): number;
   anatomist_exec_sql(connSlot: number, ptr: number, len: number): number;
+  anatomist_close_conn(connSlot: number): number;
   anatomist_checkpoint(mode: number): number;
   anatomist_corrupt_byte(file: number, offset: number, val: number): number;
   anatomist_truncate_wal(newLen: number): number;
@@ -147,6 +148,10 @@ export class WalEngine {
     const rc = this.ex.anatomist_exec_sql(connSlot, ptr, raw.length);
     this.ex.anatomist_dealloc(ptr, raw.length);
     return rc;
+  }
+
+  closeConn(connSlot: number): number {
+    return this.ex.anatomist_close_conn(connSlot);
   }
 
   checkpoint(mode: CheckpointMode): number {

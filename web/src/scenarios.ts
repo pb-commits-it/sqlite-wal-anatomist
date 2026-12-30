@@ -9,6 +9,7 @@ export interface ScenarioRunState {
   recoveredRows: number | null;
   stagedFlipOffset: number | null;
   stagedFlipOrig: number | null;
+  readerObservedRows: Record<number, number>;
   snapshot: EngineSnapshot;
 }
 
@@ -64,6 +65,7 @@ export function loadTornFrameScenario(engine: WalEngine): ScenarioRunState {
     recoveredRows: null,
     stagedFlipOffset: flipOffset,
     stagedFlipOrig: origByte,
+    readerObservedRows: { 1: 3 },
     snapshot: snap,
   };
 }
@@ -85,12 +87,47 @@ export function loadReaderPinScenario(engine: WalEngine): ScenarioRunState {
     id: "reader-pin",
     title: "Pinned Reader vs TRUNCATE",
     banner: busy
-      ? `TRUNCATE blocked (SQLITE_BUSY) · Conn B holds aReadMark[1]=${snap.shm?.ckpt_info.read_marks[1] ?? 1} · WAL stays ${snap.wal_len.toLocaleString()} B`
+      ? `TRUNCATE blocked (SQLITE_BUSY) · R1 holds aReadMark[1]=${snap.shm?.ckpt_info.read_marks[1] ?? 1} · WAL stays ${snap.wal_len.toLocaleString()} B`
       : `Checkpoint rc=${ckptRc} · WAL=${snap.wal_len.toLocaleString()} B`,
     bannerAlert: busy,
     recoveredRows: null,
     stagedFlipOffset: null,
     stagedFlipOrig: null,
+    readerObservedRows: { 1: 1 },
+    snapshot: snap,
+  };
+}
+
+/**
+ * Multi-reader starvation scenario: R1..R3 occupy aReadMark[1..3] at F1..F3 while Conn A
+ * commits F4..F5 (mxFrame=5) and PASSIVE backfills up to mxSafeFrame=1 (4 starved frames).
+ */
+export function loadMultiReaderScenario(engine: WalEngine): ScenarioRunState {
+  seedLedgerTable(engine);
+
+  engine.execSql(0, "BEGIN; INSERT INTO ledger VALUES (1, 'treasury', 10000); COMMIT;");
+  engine.execSql(1, "BEGIN; SELECT count(*) FROM ledger;");
+  engine.execSql(0, "BEGIN; INSERT INTO ledger VALUES (2, 'escrow', 2500); COMMIT;");
+  engine.execSql(2, "BEGIN; SELECT count(*) FROM ledger;");
+  engine.execSql(0, "BEGIN; INSERT INTO ledger VALUES (3, 'clearing', 4200); COMMIT;");
+  engine.execSql(3, "BEGIN; SELECT count(*) FROM ledger;");
+  engine.execSql(0, "BEGIN; INSERT INTO ledger VALUES (4, 'settlement', 1800); COMMIT;");
+  engine.execSql(0, "BEGIN; INSERT INTO ledger VALUES (5, 'reserve', 6400); COMMIT;");
+  engine.checkpoint(CheckpointMode.Passive);
+
+  const snap = engine.snapshot();
+  const iso = snap.isolation;
+  return {
+    id: "multi-reader",
+    title: "Multi-Reader Starvation (R1–R5)",
+    banner:
+      `Multi-reader starvation: mxFrame=${iso.mx_frame} · nBackfill=${iso.n_backfill} · mxSafe=${iso.mx_safe_frame} · ` +
+      `${iso.starved_frames} starved frames (${iso.starved_frame_bytes.toLocaleString()} B)`,
+    bannerAlert: iso.starved_frames > 0,
+    recoveredRows: null,
+    stagedFlipOffset: null,
+    stagedFlipOrig: null,
+    readerObservedRows: { 1: 1, 2: 2, 3: 3 },
     snapshot: snap,
   };
 }
@@ -116,12 +153,14 @@ export function loadMidTruncateScenario(engine: WalEngine): ScenarioRunState {
     recoveredRows: null,
     stagedFlipOffset: null,
     stagedFlipOrig: null,
+    readerObservedRows: {},
     snapshot: snap,
   };
 }
 
 export function runScenario(engine: WalEngine, id: ScenarioId): ScenarioRunState {
   if (id === "reader-pin") return loadReaderPinScenario(engine);
+  if (id === "multi-reader") return loadMultiReaderScenario(engine);
   if (id === "mid-truncate") return loadMidTruncateScenario(engine);
   return loadTornFrameScenario(engine);
 }
@@ -141,6 +180,7 @@ export function executePowerCutRecovery(engine: WalEngine, prev: ScenarioRunStat
     banner: detail,
     bannerAlert: Boolean(haltFrame),
     recoveredRows: rowCount,
+    readerObservedRows: {},
     snapshot: snap,
   };
 }

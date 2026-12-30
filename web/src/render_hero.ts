@@ -1,9 +1,13 @@
 import { EngineSnapshot, FrameStatus, WalFrame } from "./types";
 
-const READMARK_UNUSED = 0xffffffff;
+const HERO_MAX_VISIBLE_FRAMES = 24;
 
 function hex32(v: number): string {
   return "0x" + (v >>> 0).toString(16).padStart(8, "0");
+}
+
+function connName(slot: number): string {
+  return slot === 0 ? "Conn A" : `R${slot}`;
 }
 
 function el<K extends keyof HTMLElementTagNameMap>(
@@ -59,11 +63,31 @@ export function renderHeroWalStrip(
   if (!metaEl || !pillEl || !stripEl || !pinMetaEl || !pinTrackEl) return;
 
   const wal = snap.wal;
+  let winStart = 0;
+  let winEnd = 0;
+  let visibleFrames: WalFrame[] = [];
+
   if (wal) {
+    const total = wal.frames.length;
+    if (total <= HERO_MAX_VISIBLE_FRAMES) {
+      winStart = 0;
+      winEnd = total;
+    } else {
+      const anchor = Math.max(1, Math.min(total, cb.selectedFrame ?? wal.first_invalid_frame ?? 1)) - 1;
+      const half = Math.floor(HERO_MAX_VISIBLE_FRAMES / 2);
+      winStart = Math.max(0, Math.min(total - HERO_MAX_VISIBLE_FRAMES, anchor - half));
+      winEnd = Math.min(total, winStart + HERO_MAX_VISIBLE_FRAMES);
+    }
+    visibleFrames = wal.frames.slice(winStart, winEnd);
+
     const endian = wal.header.big_endian_checksum ? "BE" : "LE";
     const tail = wal.trailing_bytes > 0 ? ` + ${wal.trailing_bytes} B partial` : "";
+    const winNote =
+      total > HERO_MAX_VISIBLE_FRAMES
+        ? ` · Showing F${winStart + 1}..F${winEnd} of ${total} frames`
+        : "";
     metaEl.textContent =
-      `WAL STREAM · 32 B HDR + ${wal.frames.length} FRAMES (${snap.wal_len.toLocaleString()} B${tail}) · ${endian} (${hex32(wal.header.magic)})`;
+      `WAL STREAM · 32 B HDR + ${total} FRAMES (${snap.wal_len.toLocaleString()} B${tail}) · ${endian} (${hex32(wal.header.magic)})${winNote}`;
   } else {
     metaEl.textContent = `WAL STREAM · ${snap.wal_len.toLocaleString()} B (EMPTY / TRUNCATED)`;
   }
@@ -91,7 +115,7 @@ export function renderHeroWalStrip(
     hdr.append(hTop, hKv, hFlag);
     stripEl.append(hdr);
 
-    for (const f of wal.frames) {
+    for (const f of visibleFrames) {
       const btn = el("button", frameClass(f, cb.selectedFrame));
       btn.type = "button";
       btn.dataset.walFrame = String(f.index);
@@ -113,52 +137,73 @@ export function renderHeroWalStrip(
     }
   }
 
-  const shm = snap.shm;
-  const nBackfill = shm?.ckpt_info.n_backfill ?? 0;
-  const mxFrame = shm?.header_0.mx_frame ?? 0;
-  const readMarks = shm?.ckpt_info.read_marks ?? [
-    0,
-    READMARK_UNUSED,
-    READMARK_UNUSED,
-    READMARK_UNUSED,
-    READMARK_UNUSED,
-  ];
-  const activePin = readMarks.slice(1).find((m) => m !== READMARK_UNUSED) ?? null;
-
+  const iso = snap.isolation;
   pinMetaEl.replaceChildren();
-  pinMetaEl.append(
-    el("span", "pin-label-main", "SHM aReadMark[0..4]"),
-    el("span", "pin-label-sub", `mxFrame=${mxFrame} · nBackfill=${nBackfill}`)
-  );
+  pinMetaEl.append(el("span", "pin-label-main", "SHM aReadMark[0..4]"));
+  const sub = el("span", "pin-label-sub", `mxFrame=${iso.mx_frame} · nBackfill=${iso.n_backfill} · mxSafe=${iso.mx_safe_frame}`);
+  if (iso.starved_frames > 0) {
+    sub.append(" · ", el("span", "text-verm", `starved=${iso.starved_frames}`));
+  }
+  pinMetaEl.append(sub);
 
   pinTrackEl.replaceChildren();
-  if (!wal || wal.frames.length === 0) {
-    pinTrackEl.append(
-      el("div", "pin-slot backfilled", "0 WAL frames · main.db up to date · no active reader pin")
-    );
+  const read0 = iso.read_mark_slots[0];
+  if (!wal || visibleFrames.length === 0) {
+    const r0Note =
+      read0 && read0.holder_conns.length > 0
+        ? ` · ${read0.holder_conns.map(connName).join(", ")} reading main.db via READ0`
+        : " · no active reader pin";
+    const emptySlot = el("div", "pin-slot backfilled", `0 WAL frames · main.db up to date${r0Note}`);
+    emptySlot.title = emptySlot.textContent ?? "";
+    pinTrackEl.append(emptySlot);
     return;
   }
 
-  for (let i = 1; i <= wal.frames.length; i++) {
-    const f = wal.frames[i - 1];
-    const isPinned = activePin !== null && activePin === i && snap.conn_in_tx[1];
-    const isPinnedAtZero = activePin === 0 && i === 1 && snap.conn_in_tx[1];
-    const isBackfilled = i <= nBackfill;
+  const dynamicSlots = iso.read_mark_slots.slice(1);
+  for (const f of visibleFrames) {
+    const i = f.index;
+    const pinnedAtI = dynamicSlots.filter((rm) => rm.mark_frame === i && rm.holder_conns.length > 0);
+    const hasRead0AtF1 = i === 1 && read0 && read0.holder_conns.length > 0;
+    const isBackfilled = i <= iso.n_backfill;
 
     let cls = "pin-slot";
     let label = `F${i} · Eligible`;
-    if (isPinned || isPinnedAtZero) {
+    let detail = label;
+
+    if (pinnedAtI.length > 0) {
       cls += " pinned";
-      label = isPinnedAtZero
-        ? `F${i} · Conn B pinned at 0 (blocks TRUNCATE)`
-        : `F${i} · Conn B aReadMark=${activePin} (pinned)`;
+      const parts = pinnedAtI.map(
+        (rm) => `${rm.holder_conns.map(connName).join(", ")} @ ${rm.lock_name}`
+      );
+      label = `F${i} · ${parts.join("; ")}`;
+      detail = `${label} (blocks TRUNCATE${pinnedAtI.some((rm) => rm.blocks_backfill) ? " & backfill" : ""})`;
+    } else if (hasRead0AtF1) {
+      const holders = read0.holder_conns.map(connName).join(", ");
+      if (read0.blocks_truncate_indirect) {
+        cls += " pinned";
+        label = `F1 · ${holders} @ READ0 (main.db · indirect)`;
+        detail = `${holders} reading main.db via READ0; blocks backfill and indirectly blocks TRUNCATE`;
+      } else {
+        cls += " backfilled";
+        label = `F1 · ${holders} @ READ0 (main.db)`;
+        detail = `${holders} reading main.db via READ0 at backfill parity (allows TRUNCATE)`;
+      }
     } else if (isBackfilled) {
       cls += " backfilled";
-      label = `F${i} · Backfilled to main.db`;
-    } else if (f && f.status !== "Valid") {
+      label = `F${i} · Backfilled`;
+      detail = `Frame ${i} covered by nBackfill (${iso.n_backfill})`;
+    } else if (f.status !== "Valid") {
       cls += " broken";
       label = `F${i} · ${f.status === "AfterBreak" ? "Unreplayed tail" : "Recovery halt"}`;
+      detail = `Frame ${i}: ${f.status}`;
+    } else if (iso.starved_frames > 0 && i > iso.mx_safe_frame) {
+      label = `F${i} · Starved (> mxSafe F${iso.mx_safe_frame})`;
+      detail = `Frame ${i} cannot be backfilled while mxSafeFrame=${iso.mx_safe_frame}`;
     }
-    pinTrackEl.append(el("div", cls, label));
+
+    const slotNode = el("div", cls, label);
+    slotNode.title = detail;
+    slotNode.setAttribute("aria-label", detail);
+    pinTrackEl.append(slotNode);
   }
 }

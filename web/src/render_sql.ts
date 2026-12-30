@@ -17,8 +17,16 @@ export function renderSqlAndScrubber(snap: EngineSnapshot, scrubIndex: number): 
 
   if (statusEl) {
     const a = snap.conn_in_tx[0] ? "in-tx" : "idle";
-    const b = snap.conn_in_tx[1] ? "pinned-tx" : "idle";
-    statusEl.textContent = `Conn A (Writer): ${a} · Conn B (Reader): ${b}`;
+    const pinned = snap.isolation.readers
+      .filter((r) => r.conn_slot >= 1 && r.in_tx)
+      .map((r) =>
+        r.read_mark_slot === 0
+          ? `R${r.conn_slot}(main.db)`
+          : r.snapshot_frame !== null
+            ? `R${r.conn_slot}(F${r.snapshot_frame})`
+            : `R${r.conn_slot}(tx)`
+      );
+    statusEl.textContent = `Conn A: ${a} · Pinned readers: ${pinned.length > 0 ? pinned.join(", ") : "none"}`;
   }
 
   if (resultEl) {

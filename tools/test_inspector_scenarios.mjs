@@ -166,7 +166,111 @@ try {
   assert.ok(shmCheck.walWhilePinned > 0, `WAL must remain > 0 B while Conn B holds aReadMark[1], got ${shmCheck.walWhilePinned}`);
   assert.equal(shmCheck.walAfterRelease, 0, `WAL must shrink to 0 B once Conn B commits and TRUNCATE runs, got ${shmCheck.walAfterRelease}`);
 
-  console.log(JSON.stringify({ ok: true, syncCheck, hexCheck, btreeCheck, shmCheck }, null, 2));
+  // 4. Multi-reader snapshot isolation, R5 READ4 slot sharing (F2), BUSY_SNAPSHOT (517), stepped backfill & heroBottom <= 900
+  const multiReaderCheck = await evalJson(`(() => {
+    const sel = document.getElementById("scenario-select");
+    const hasOpt = Array.from(sel.options).some((o) => o.value === "multi-reader");
+    if (!hasOpt) return { missingScenario: true };
+    sel.value = "multi-reader";
+    sel.dispatchEvent(new Event("change"));
+    document.getElementById("tab-shm").click();
+
+    const heroBottom = Math.round(document.getElementById("hero-plate").getBoundingClientRect().bottom);
+    const grid = document.getElementById("reader-sim-grid");
+    const appendBtn = document.getElementById("btn-writer-append");
+    if (!grid || !appendBtn) return { missingScenario: false, missingControls: true, heroBottom };
+
+    const clickReader = (slot, action) => {
+      const btn = grid.querySelector("[data-reader-slot='" + slot + "'][data-reader-action='" + action + "']");
+      if (!btn) throw new Error("Missing reader button slot=" + slot + " action=" + action);
+      btn.click();
+    };
+    const cardText = (slot) => grid.querySelector("[data-reader-card='" + slot + "']")?.textContent || "";
+    const backfillNow = () => {
+      const m = /nBackfill=(\\d+)/.exec(document.getElementById("isolation-summary")?.textContent || "");
+      return m ? Number(m[1]) : -1;
+    };
+
+    const initialLocks = document.getElementById("shm-locks-body").textContent;
+    const initialSummary = document.getElementById("isolation-summary")?.textContent || "";
+
+    // F2: F5 is already committed in multi-reader scenario -> R4 takes READ4 at mark 5 (5 rows)
+    clickReader(4, "pin");
+    const r4Card = cardText(4);
+
+    // Conn A appends F6, then R5 pins -> shares READ4 at mark 5 while reading snapshot F6 (6 rows)
+    appendBtn.click();
+    clickReader(5, "pin");
+    const r5Card = cardText(5);
+    const r5Pill = document.getElementById("recovery-pill").textContent;
+    const locksAfterR5 = document.getElementById("shm-locks-body").textContent;
+
+    // Stale R1 write upgrade -> deterministic SQLITE_BUSY_SNAPSHOT (517) while keeping R1 snapshot
+    clickReader(1, "upgrade");
+    const busySnapPill = document.getElementById("recovery-pill").textContent;
+    clickReader(1, "query");
+    const r1CardAfterUpgrade = cardText(1);
+
+    // Release R1 -> R2 -> R3 -> R4 and run PASSIVE after each -> nBackfill steps 2 -> 3 -> 5 -> 5
+    const passiveBtn = document.getElementById("btn-ckpt-passive");
+    const truncBtn = document.getElementById("btn-ckpt-truncate");
+    const backfillSteps = [];
+    for (const slot of [1, 2, 3, 4]) {
+      clickReader(slot, "release");
+      passiveBtn.click();
+      backfillSteps.push(backfillNow());
+    }
+
+    // TRUNCATE blocked while R5 still holds READ4
+    truncBtn.click();
+    const walWhileR5Pinned = Number(document.body.dataset.walBytes || 0);
+    const diffWhileR5Pinned = document.getElementById("ckpt-diff-card").textContent;
+
+    // Release R5 -> TRUNCATE shrinks -wal to 0 B
+    clickReader(5, "release");
+    truncBtn.click();
+    const walAfterR5Release = Number(document.body.dataset.walBytes || 0);
+
+    return {
+      missingScenario: false,
+      missingControls: false,
+      heroBottom,
+      initialLocks,
+      initialSummary,
+      r4Card,
+      r5Card,
+      r5Pill,
+      locksAfterR5,
+      busySnapPill,
+      r1CardAfterUpgrade,
+      backfillSteps,
+      walWhileR5Pinned,
+      diffWhileR5Pinned,
+      walAfterR5Release,
+    };
+  })()`);
+  assert.equal(multiReaderCheck.missingScenario, false, "multi-reader scenario option must exist");
+  assert.equal(multiReaderCheck.missingControls, false, "Multi-reader workbench (#reader-sim-grid, #btn-writer-append) must exist");
+  assert.ok(multiReaderCheck.heroBottom <= 900, `multi-reader heroBottom=${multiReaderCheck.heroBottom} > 900`);
+  assert.match(multiReaderCheck.initialLocks, /R1/);
+  assert.match(multiReaderCheck.initialLocks, /R2/);
+  assert.match(multiReaderCheck.initialLocks, /R3/);
+  assert.match(multiReaderCheck.r4Card, /READ4/);
+  assert.match(multiReaderCheck.r4Card, /5 rows/);
+  assert.match(multiReaderCheck.r5Card, /READ4/);
+  assert.match(multiReaderCheck.r5Card, /mark F5/);
+  assert.match(multiReaderCheck.r5Card, /snap F6/);
+  assert.match(multiReaderCheck.r5Card, /6 rows/);
+  assert.match(multiReaderCheck.locksAfterR5, /R4,\s*R5/);
+  assert.match(multiReaderCheck.busySnapPill, /SQLITE_BUSY_SNAPSHOT/);
+  assert.match(multiReaderCheck.busySnapPill, /517/);
+  assert.match(multiReaderCheck.r1CardAfterUpgrade, /1 row/);
+  assert.deepEqual(multiReaderCheck.backfillSteps, [2, 3, 5, 5], "nBackfill must step 2 -> 3 -> 5 -> 5 while R5 shares READ4");
+  assert.ok(multiReaderCheck.walWhileR5Pinned > 0, "WAL stays > 0 B while R5 shares READ4");
+  assert.match(multiReaderCheck.diffWhileR5Pinned, /SQLITE_BUSY/i);
+  assert.equal(multiReaderCheck.walAfterR5Release, 0, "TRUNCATE resets WAL to 0 B after R5 commits");
+
+  console.log(JSON.stringify({ ok: true, syncCheck, hexCheck, btreeCheck, shmCheck, multiReaderCheck }, null, 2));
 } finally {
   await close();
   server.close();

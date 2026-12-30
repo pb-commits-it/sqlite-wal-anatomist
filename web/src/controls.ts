@@ -136,15 +136,169 @@ export function bindControls(ctx: ControllerCtx): void {
 
   document.getElementById("btn-pin-reader")?.addEventListener("click", () => {
     engine.execSql(1, "BEGIN; SELECT count(*) FROM ledger;");
-    ctx.setState({ ...ctx.getState(), banner: "Conn B pinned active read snapshot (aReadMark held)", bannerAlert: false, snapshot: engine.snapshot() });
+    const after = engine.snapshot();
+    const rowCount = Number(after.last_query.rows[0]?.[0] ?? 0);
+    const cur = ctx.getState();
+    ctx.setState({
+      ...cur,
+      readerObservedRows: { ...cur.readerObservedRows, 1: rowCount },
+      banner: `R1 pinned active read snapshot (${rowCount} ${rowCount === 1 ? "row" : "rows"})`,
+      bannerAlert: false,
+      snapshot: after,
+    });
     ctx.renderAll();
   });
   document.getElementById("btn-ckpt-passive")?.addEventListener("click", () => runCheckpointDiff(CheckpointMode.Passive, "PASSIVE"));
   document.getElementById("btn-ckpt-truncate")?.addEventListener("click", () => runCheckpointDiff(CheckpointMode.Truncate, "TRUNCATE"));
   document.getElementById("btn-release-reader")?.addEventListener("click", () => {
     engine.execSql(1, "COMMIT;");
-    ctx.setState({ ...ctx.getState(), banner: "Conn B committed · Reader pin released — TRUNCATE can now reset -wal to 0 B", bannerAlert: false, snapshot: engine.snapshot() });
+    const after = engine.snapshot();
+    const cur = ctx.getState();
+    const nextRows = { ...cur.readerObservedRows };
+    delete nextRows[1];
+    ctx.setState({
+      ...cur,
+      readerObservedRows: nextRows,
+      banner: "R1 committed · Reader pin released — TRUNCATE can now reclaim -wal if no other readers hold marks",
+      bannerAlert: false,
+      snapshot: after,
+    });
     ctx.renderAll();
+  });
+
+  document.getElementById("btn-writer-append")?.addEventListener("click", () => {
+    const rc = engine.execSql(
+      0,
+      "BEGIN; INSERT INTO ledger VALUES ((SELECT COALESCE(MAX(id), 0) + 1 FROM ledger), 'live-tx', 1500); COMMIT;"
+    );
+    const after = engine.snapshot();
+    const iso = after.isolation;
+    ctx.setState({
+      ...ctx.getState(),
+      banner:
+        rc === 0
+          ? `Conn A committed next row · mxFrame=${iso.mx_frame} · nBackfill=${iso.n_backfill} · mxSafe=${iso.mx_safe_frame}`
+          : `Conn A commit failed: ${after.last_error ?? `rc=${rc}`}`,
+      bannerAlert: rc !== 0 || iso.starved_frames > 0,
+      snapshot: after,
+    });
+    ctx.setScrubIndex(Math.max(0, after.vfs_events.length - 1));
+    ctx.renderAll();
+  });
+
+  document.getElementById("reader-sim-grid")?.addEventListener("click", (ev) => {
+    const btn = (ev.target as HTMLElement | null)?.closest<HTMLButtonElement>("button[data-reader-action]");
+    if (!btn || btn.disabled) return;
+    const action = btn.dataset.readerAction;
+    const slot = Number(btn.dataset.readerSlot || 0);
+    if (!Number.isInteger(slot) || slot < 1 || slot > 5) return;
+
+    const cur = ctx.getState();
+    const beforeReader = cur.snapshot.isolation.readers[slot];
+    const probesBefore = beforeReader?.shm_busy_probes ?? 0;
+
+    if (action === "pin") {
+      const rc = engine.execSql(slot, "BEGIN; SELECT count(*) FROM ledger;");
+      const after = engine.snapshot();
+      const r = after.isolation.readers[slot];
+      const rowCount = Number(after.last_query.rows[0]?.[0] ?? 0);
+      const probesDelta = (r?.shm_busy_probes ?? 0) - probesBefore;
+      const nextRows = rc === 0 ? { ...cur.readerObservedRows, [slot]: rowCount } : cur.readerObservedRows;
+
+      let banner: string;
+      let alert = rc !== 0;
+      if (rc !== 0) {
+        banner = `R${slot} pin failed (rc=${rc}, ext=${after.last_extended_rc}): ${after.last_error ?? "error"}`;
+      } else if (r?.read_mark_slot === 0) {
+        banner = `R${slot} pinned main.db via READ0 (${rowCount} ${rowCount === 1 ? "row" : "rows"}) — allows TRUNCATE while nBackfill == mxFrame`;
+      } else if (
+        r &&
+        r.read_mark_slot !== null &&
+        r.snapshot_frame !== null &&
+        r.read_mark_frame !== null &&
+        r.snapshot_frame !== r.read_mark_frame
+      ) {
+        banner =
+          `R${slot} succeeded (${rowCount} ${rowCount === 1 ? "row" : "rows"}) by sharing READ${r.read_mark_slot} ` +
+          `(mark F${r.read_mark_frame}, snap F${r.snapshot_frame}) after ${r.shm_busy_probes} xShmLock probes (+${probesDelta}) ` +
+          `— backfill stays capped at F${r.read_mark_frame}`;
+        alert = true;
+      } else if (r && r.read_mark_slot !== null) {
+        banner =
+          `R${slot} pinned snap F${r.snapshot_frame ?? r.read_mark_frame ?? "?"} via READ${r.read_mark_slot} ` +
+          `(mark F${r.read_mark_frame ?? "?"}) · ${rowCount} ${rowCount === 1 ? "row" : "rows"}`;
+      } else {
+        banner = `R${slot} transaction opened (${rowCount} ${rowCount === 1 ? "row" : "rows"})`;
+      }
+
+      ctx.setState({ ...cur, readerObservedRows: nextRows, banner, bannerAlert: alert, snapshot: after });
+      ctx.setScrubIndex(Math.max(0, after.vfs_events.length - 1));
+      ctx.renderAll();
+    } else if (action === "query") {
+      const rc = engine.execSql(slot, "SELECT count(*) FROM ledger;");
+      const after = engine.snapshot();
+      const rowCount = Number(after.last_query.rows[0]?.[0] ?? 0);
+      const nextRows = rc === 0 ? { ...cur.readerObservedRows, [slot]: rowCount } : cur.readerObservedRows;
+      const r = after.isolation.readers[slot];
+      const snapDesc =
+        r?.read_mark_slot === 0
+          ? "main.db via READ0"
+          : r?.snapshot_frame !== null && r?.snapshot_frame !== undefined
+            ? `snap F${r.snapshot_frame}`
+            : "latest committed state";
+      ctx.setState({
+        ...cur,
+        readerObservedRows: nextRows,
+        banner:
+          rc === 0
+            ? `R${slot} query observed ${rowCount} ${rowCount === 1 ? "row" : "rows"} (${snapDesc})`
+            : `R${slot} query error: ${after.last_error ?? `rc=${rc}`}`,
+        bannerAlert: rc !== 0,
+        snapshot: after,
+      });
+      ctx.setScrubIndex(Math.max(0, after.vfs_events.length - 1));
+      ctx.renderAll();
+    } else if (action === "upgrade") {
+      const rc = engine.execSql(
+        slot,
+        `INSERT INTO ledger VALUES ((SELECT COALESCE(MAX(id), 0) + 1 FROM ledger), 'r${slot}-upgrade', 1);`
+      );
+      const after = engine.snapshot();
+      const ext = after.last_extended_rc;
+      const isBusySnap = ext === 517;
+      const primaryRc = ext > 0 ? ext & 0xff : rc;
+      ctx.setState({
+        ...cur,
+        banner:
+          rc === 0
+            ? `R${slot} upgraded read tx to write (snapshot was at WAL tip; COMMIT to publish)`
+            : isBusySnap
+              ? `R${slot} write upgrade rejected: SQLITE_BUSY_SNAPSHOT (rc=${primaryRc}, ext=517) — stale snapshot preserved`
+              : `R${slot} write upgrade failed (rc=${primaryRc}, ext=${ext}): ${after.last_error ?? "error"}`,
+        bannerAlert: rc !== 0,
+        snapshot: after,
+      });
+      ctx.setScrubIndex(Math.max(0, after.vfs_events.length - 1));
+      ctx.renderAll();
+    } else if (action === "release") {
+      const rc = engine.execSql(slot, "COMMIT;");
+      const after = engine.snapshot();
+      const nextRows = { ...cur.readerObservedRows };
+      delete nextRows[slot];
+      const iso = after.isolation;
+      ctx.setState({
+        ...cur,
+        readerObservedRows: nextRows,
+        banner:
+          rc === 0
+            ? `R${slot} released (COMMIT) · mxSafeFrame=${iso.mx_safe_frame} · starved=${iso.starved_frames}`
+            : `R${slot} release error: ${after.last_error ?? `rc=${rc}`}`,
+        bannerAlert: rc !== 0,
+        snapshot: after,
+      });
+      ctx.setScrubIndex(Math.max(0, after.vfs_events.length - 1));
+      ctx.renderAll();
+    }
   });
 
   document.getElementById("btn-exec-sql")?.addEventListener("click", () => {
@@ -157,11 +311,13 @@ export function bindControls(ctx: ControllerCtx): void {
     const rc = engine.execSql(slot, sql);
     const snap = engine.snapshot();
     const errText = rc === -3 ? "SQL exceeds 64 KiB cap" : snap.last_error ?? `rc=${rc}`;
+    const label = slot === 0 ? "Conn A" : `R${slot}`;
+    const extNote = rc !== 0 && snap.last_extended_rc > 0 && snap.last_extended_rc !== rc ? ` (ext=${snap.last_extended_rc})` : "";
     ctx.setState({
       ...ctx.getState(),
       banner: rc === 0
-        ? `Conn ${slot === 0 ? "A" : "B"} executed SQL · WAL=${snap.wal_len.toLocaleString()} B`
-        : `Conn ${slot === 0 ? "A" : "B"} error: ${errText}`,
+        ? `${label} executed SQL · WAL=${snap.wal_len.toLocaleString()} B`
+        : `${label} error${extNote}: ${errText}`,
       bannerAlert: rc !== 0 || snap.wal?.first_invalid_frame !== null,
       snapshot: snap,
     });

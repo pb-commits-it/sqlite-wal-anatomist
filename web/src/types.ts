@@ -233,4 +233,4 @@ export interface ByteEditRecord {
   nextVal: number;
 }
 
-export type ScenarioId = "torn-frame" | "reader-pin" | "mid-truncate";
+export type ScenarioId = "torn-frame" | "reader-pin" | "multi-reader" | "mid-truncate";
