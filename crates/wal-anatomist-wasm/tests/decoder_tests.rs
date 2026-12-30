@@ -3,7 +3,8 @@ use wal_anatomist_wasm::btree::{
 };
 use wal_anatomist_wasm::shm::{decode_shm, READMARK_NOT_USED};
 use wal_anatomist_wasm::wal::{
-    decode_wal, wal_checksum_bytes, FrameStatus, WAL_MAGIC_BE, WAL_MAGIC_LE,
+    compute_frame_checksum_diff, decode_wal, diff_wal_bytes, wal_checksum_bytes, FrameStatus,
+    WAL_MAGIC_BE, WAL_MAGIC_LE,
 };
 
 const SAMPLE_DB: &[u8] = include_bytes!("fixtures/sample.db");
@@ -175,4 +176,97 @@ fn handles_sqlite_varint_edges_and_rejects_malformed_inputs_without_panic() {
     let fwal = decode_wal(&bad_fmt_wal).expect("decode bad format WAL");
     assert!(!fwal.header.format_valid);
     assert_eq!(fwal.first_invalid_frame, Some(0));
+}
+
+#[test]
+fn wal_decode_frame_order_prefers_salt_mismatch_over_zero_page() {
+    // R8: SQLite 3.49.2 walDecodeFrame checks (1) salt -> (2) page_no != 0 -> (3) checksum.
+    let mut mutated = SAMPLE_WAL.to_vec();
+    // Corrupt Frame 1 with BOTH page_no == 0 AND mismatched salt_1.
+    mutated[32..36].copy_from_slice(&0u32.to_be_bytes());
+    mutated[32 + 8] ^= 0x01;
+    let decoded = decode_wal(&mutated).expect("decode frame with both bad salt and zero page");
+    assert_eq!(
+        decoded.frames[0].status,
+        FrameStatus::SaltMismatch,
+        "Check #1 (salt match) must take precedence over Check #2 (page_no != 0)"
+    );
+    assert_eq!(decoded.first_invalid_frame, Some(1));
+    assert!(decoded.frames[0]
+        .halt_reason
+        .as_deref()
+        .unwrap_or("")
+        .contains("Check #1"));
+}
+
+#[test]
+fn computes_exact_frame_checksum_diff_salt_xor_sectors_and_wal_byte_diff() {
+    // 1. LE WAL: flip 1 bit in Frame 1 payload sector 7 (offset 32 + 24 + 3600)
+    let mut mutated = SAMPLE_WAL.to_vec();
+    let flip_off = 32 + 24 + 3600;
+    mutated[flip_off] ^= 0x01;
+
+    let diff = compute_frame_checksum_diff(&mutated, 1, Some(SAMPLE_WAL))
+        .expect("compute Frame 1 checksum diff");
+    assert_eq!(diff.frame_index, 1);
+    assert_eq!(diff.status, FrameStatus::ChecksumMismatch);
+    assert!(diff.salt_matches);
+    assert_eq!(diff.salt_byte_xor, [0u8; 8]);
+    assert!(diff.s0_xor != 0 || diff.s1_xor != 0);
+    assert_eq!(
+        diff.differing_bits,
+        diff.s0_xor.count_ones() + diff.s1_xor.count_ones()
+    );
+    for i in 0..8 {
+        assert_eq!(
+            diff.checksum_byte_xor[i],
+            diff.stored_bytes[i] ^ diff.expected_bytes[i]
+        );
+    }
+    assert_eq!(diff.sector_checkpoints.len(), 8);
+    assert_eq!(diff.sector_checkpoints[0].matches_baseline, Some(true));
+    assert_eq!(diff.sector_checkpoints[7].matches_baseline, Some(false));
+
+    let wal_diff = diff_wal_bytes(SAMPLE_WAL, &mutated);
+    assert_eq!(wal_diff.changed_bytes, 1);
+    assert_eq!(wal_diff.runs.len(), 1);
+    assert_eq!(wal_diff.runs[0].start, flip_off);
+    assert_eq!(wal_diff.runs[0].end, flip_off + 1);
+
+    // 2. Salt-mismatch on Frame 3 of SAMPLE_WAL: salt XOR non-zero!
+    let diff3 = compute_frame_checksum_diff(SAMPLE_WAL, 3, None).expect("Frame 3 diff");
+    assert_eq!(diff3.status, FrameStatus::SaltMismatch);
+    assert!(!diff3.salt_matches);
+    assert!(diff3.salt_byte_xor.iter().any(|&b| b != 0));
+
+    // 3. BE WAL salt-only mutation leaves checksum matching while salt_byte_xor != 0
+    let page_size = 4096usize;
+    let mut be_wal = vec![0u8; 32 + 24 + page_size];
+    be_wal[0..4].copy_from_slice(&WAL_MAGIC_BE.to_be_bytes());
+    be_wal[4..8].copy_from_slice(&3_007_000u32.to_be_bytes());
+    be_wal[8..12].copy_from_slice(&(page_size as u32).to_be_bytes());
+    be_wal[16..20].copy_from_slice(&0x1122_3344u32.to_be_bytes());
+    be_wal[20..24].copy_from_slice(&0x5566_7788u32.to_be_bytes());
+    let (hs0, hs1) = wal_checksum_bytes(true, &be_wal[0..24], (0, 0));
+    be_wal[24..28].copy_from_slice(&hs0.to_be_bytes());
+    be_wal[28..32].copy_from_slice(&hs1.to_be_bytes());
+    {
+        let f = &mut be_wal[32..];
+        f[0..4].copy_from_slice(&1u32.to_be_bytes());
+        f[4..8].copy_from_slice(&1u32.to_be_bytes());
+        f[8..12].copy_from_slice(&0x1122_3345u32.to_be_bytes()); // salt_1 ^= 1
+        f[12..16].copy_from_slice(&0x5566_7788u32.to_be_bytes());
+        let mid = wal_checksum_bytes(true, &f[0..8], (hs0, hs1));
+        let (fs0, fs1) = wal_checksum_bytes(true, &f[24..24 + page_size], mid);
+        f[16..20].copy_from_slice(&fs0.to_be_bytes());
+        f[20..24].copy_from_slice(&fs1.to_be_bytes());
+    }
+    let be_diff = compute_frame_checksum_diff(&be_wal, 1, None).expect("BE Frame 1 diff");
+    assert_eq!(be_diff.status, FrameStatus::SaltMismatch);
+    assert!(!be_diff.salt_matches);
+    assert_eq!(be_diff.salt_byte_xor, [0, 0, 0, 1, 0, 0, 0, 0]);
+    assert_eq!(
+        be_diff.differing_bits, 0,
+        "salts at [+8..+16) are excluded from (s0, s1) checksum"
+    );
 }

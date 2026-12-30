@@ -133,6 +133,39 @@ export function loadMultiReaderScenario(engine: WalEngine): ScenarioRunState {
 }
 
 /**
+ * Real SQLite checkpoint-cycle stale-salt tail scenario: commits F1..F5, runs PASSIVE
+ * checkpoint (nBackfill=5), then commits 2 new rows so SQLite wraps to F1 with salt_1+1
+ * and new salt_2 while leaving genuine stale-salt frames F3..F5 at the tail of -wal.
+ */
+export function loadStaleSaltScenario(engine: WalEngine): ScenarioRunState {
+  seedLedgerTable(engine);
+
+  engine.execSql(0, "BEGIN; INSERT INTO ledger VALUES (1, 'gen0-tx1', 1000); COMMIT;");
+  engine.execSql(0, "BEGIN; INSERT INTO ledger VALUES (2, 'gen0-tx2', 2000); COMMIT;");
+  engine.execSql(0, "BEGIN; INSERT INTO ledger VALUES (3, 'gen0-tx3', 3000); COMMIT;");
+  engine.execSql(0, "BEGIN; INSERT INTO ledger VALUES (4, 'gen0-tx4', 4000); COMMIT;");
+  engine.execSql(0, "BEGIN; INSERT INTO ledger VALUES (5, 'gen0-tx5', 5000); COMMIT;");
+  engine.checkpoint(CheckpointMode.Passive);
+  engine.execSql(0, "BEGIN; INSERT INTO ledger VALUES (6, 'gen1-tx6', 6000); COMMIT;");
+  engine.execSql(0, "BEGIN; INSERT INTO ledger VALUES (7, 'gen1-tx7', 7000); COMMIT;");
+
+  const snap = engine.snapshot();
+  return {
+    id: "stale-salt",
+    title: "Real Cycle Stale-Salt Tail",
+    banner:
+      `Checkpoint rollover: F1..F${snap.isolation.mx_frame} carry new salt_1 (0x${(snap.wal?.header.salt_1 ?? 0).toString(16).padStart(8, "0")}) ` +
+      `· F${snap.wal?.first_invalid_frame ?? 3}..F${snap.wal?.frames.length ?? 5} are stale-salt tail frames (Check #1 halt)`,
+    bannerAlert: true,
+    recoveredRows: null,
+    stagedFlipOffset: null,
+    stagedFlipOrig: null,
+    readerObservedRows: {},
+    snapshot: snap,
+  };
+}
+
+/**
  * Mid-frame truncation scenario: slices WAL mid-way through Frame 3.
  */
 export function loadMidTruncateScenario(engine: WalEngine): ScenarioRunState {
@@ -161,6 +194,7 @@ export function loadMidTruncateScenario(engine: WalEngine): ScenarioRunState {
 export function runScenario(engine: WalEngine, id: ScenarioId): ScenarioRunState {
   if (id === "reader-pin") return loadReaderPinScenario(engine);
   if (id === "multi-reader") return loadMultiReaderScenario(engine);
+  if (id === "stale-salt") return loadStaleSaltScenario(engine);
   if (id === "mid-truncate") return loadMidTruncateScenario(engine);
   return loadTornFrameScenario(engine);
 }

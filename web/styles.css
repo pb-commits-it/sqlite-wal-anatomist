@@ -126,6 +126,23 @@ button.wal-cell:hover { border-color: var(--ink); }
 .span-btn { min-height: 44px; text-align: left; padding: 8px 10px; border: 1px solid var(--rule-soft); background: var(--paper); color: var(--ink-2); font-size: 11.5px; cursor: pointer; overflow-wrap: anywhere; }
 .span-btn:hover { border-color: var(--ink); color: var(--ink); }
 .span-btn.active { border-color: var(--cy-ink); background: var(--cy-soft); color: var(--cy-ink); font-weight: 600; }
+.diff-card { margin-top: 16px; }
+.alert-detail { border-color: var(--verm); background: var(--verm-soft); color: var(--verm-ink); font-weight: 600; }
+.diff-pipeline { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 8px; margin-bottom: 12px; }
+.diff-stage { border: 1px solid var(--rule-soft); background: var(--paper); padding: 8px 10px; display: flex; flex-direction: column; gap: 3px; font-size: 11.5px; min-width: 0; overflow-wrap: anywhere; }
+.diff-stage.alert { border-color: var(--verm); background: var(--verm-soft); }
+.diff-grids { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.diff-subcard { min-width: 0; }
+.diff-byte-table th, .diff-byte-table td { text-align: center; padding: 6px; font-size: 11.5px; }
+.diff-byte-table td:first-child, .diff-byte-table th:first-child { text-align: left; }
+.diff-byte-hit { background: var(--cy-soft); color: var(--cy-ink); font-weight: 600; }
+.diff-xor-hit { background: var(--verm-soft); color: var(--verm-ink); font-weight: 600; }
+.sector-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 6px; margin-top: 6px; }
+.sector-chip { min-height: 44px; min-width: 44px; padding: 6px 10px; border: 1px solid var(--rule); background: var(--paper); color: var(--ink-2); font-size: 11px; text-align: left; cursor: pointer; overflow-wrap: anywhere; }
+.sector-chip:hover { border-color: var(--ink); color: var(--ink); }
+.sector-chip.changed { border: 1.5px solid var(--verm); background: var(--verm-soft); color: var(--verm-ink); font-weight: 600; }
+.diff-runs { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
+.diff-run-row { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; border: 1px solid var(--rule-soft); background: var(--paper); padding: 6px 10px; }
 
 .btree-bar { display: flex; width: 100%; height: 28px; border: 1px solid var(--ink); margin: 10px 0 8px; overflow: hidden; }
 .btree-seg { height: 100%; }
@@ -182,7 +199,7 @@ button.wal-cell:hover { border-color: var(--ink); }
 .foot { display: flex; flex-wrap: wrap; gap: 6px 18px; padding: 16px 0 0; font-size: 11px; color: var(--ink-3); text-transform: uppercase; letter-spacing: 0.04em; }
 
 @media (max-width: 1020px) {
-  .hero-head, .drawer-grid, .arch-grid { grid-template-columns: 1fr; }
+  .hero-head, .drawer-grid, .arch-grid, .diff-grids { grid-template-columns: 1fr; }
   .pin-horizon { grid-template-columns: 1fr; }
 }
 @media (max-width: 640px) {

@@ -4,7 +4,10 @@
 
 use crate::btree::{decode_btree_page_in_image, decode_db_header, BTreePageDecoded, DbHeader};
 use crate::shm::{decode_shm, ShmDecoded, READMARK_NOT_USED};
-use crate::wal::{decode_wal, WalFileDecoded};
+use crate::wal::{
+    compute_frame_checksum_diff, decode_wal, diff_wal_bytes, FrameChecksumDiff, WalByteDiffSummary,
+    WalFileDecoded,
+};
 use crate::ArenaFile;
 use serde::{Deserialize, Serialize};
 use std::ffi::CStr;
@@ -34,6 +37,12 @@ extern "C" {
     fn anatomist_c_close_conn(conn_slot: u8) -> i32;
     fn anatomist_c_checkpoint(mode: u8, out_log: *mut i32, out_ckpt: *mut i32) -> i32;
     fn anatomist_c_corrupt_byte(file_kind: u8, offset: u32, val: u8) -> i32;
+    fn anatomist_c_inject_fault(
+        fault_kind: u8,
+        frame_index_1based: u32,
+        param1: u32,
+        param2: u32,
+    ) -> i32;
     fn anatomist_c_truncate_wal(new_len: u32) -> i32;
     fn anatomist_c_power_cut(drop_unsynced_tail_frames: u32) -> i32;
     fn anatomist_c_arena_len(file_kind: u8) -> u32;
@@ -74,6 +83,29 @@ impl CheckpointMode {
             1 => Some(Self::Full),
             2 => Some(Self::Restart),
             3 => Some(Self::Truncate),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum FaultKind {
+    BitFlip = 0,
+    TornSector = 1,
+    TornTruncate = 2,
+    SaltMismatch = 3,
+    ZeroPage = 4,
+}
+
+impl FaultKind {
+    pub fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::BitFlip),
+            1 => Some(Self::TornSector),
+            2 => Some(Self::TornTruncate),
+            3 => Some(Self::SaltMismatch),
+            4 => Some(Self::ZeroPage),
             _ => None,
         }
     }
@@ -161,6 +193,8 @@ pub struct EngineSnapshot {
     pub db_header: Option<DbHeader>,
     pub btree_pages: Vec<BTreePageDecoded>,
     pub wal: Option<WalFileDecoded>,
+    pub wal_diff: Option<WalByteDiffSummary>,
+    pub break_frame_diff: Option<FrameChecksumDiff>,
     pub shm: Option<ShmDecoded>,
     pub shm_locks: ShmLockSnapshot,
     pub isolation: SnapshotIsolationSummary,
@@ -172,6 +206,30 @@ pub struct EngineSnapshot {
 }
 
 static LAST_CKPT: Mutex<Option<CheckpointResult>> = Mutex::new(None);
+static WAL_BASELINE: Mutex<Option<Vec<u8>>> = Mutex::new(None);
+
+fn clear_wal_baseline() {
+    *WAL_BASELINE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+fn capture_wal_baseline_if_absent() {
+    let mut guard = WAL_BASELINE.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_some() {
+        return;
+    }
+    let len = arena_len(ArenaFile::Wal) as usize;
+    if len == 0 {
+        return;
+    }
+    let mut buf = Vec::new();
+    if buf.try_reserve_exact(len).is_err() {
+        return;
+    }
+    buf.resize(len, 0);
+    if arena_read_into(ArenaFile::Wal, 0, &mut buf).is_ok() {
+        *guard = Some(buf);
+    }
+}
 
 fn c_last_error() -> String {
     let mut len = 0usize;
@@ -195,6 +253,7 @@ fn c_last_query() -> Result<QueryResult, String> {
 
 pub fn init_engine(page_size: u32) -> Result<(), String> {
     *LAST_CKPT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    clear_wal_baseline();
     let rc = unsafe { anatomist_c_init(page_size) };
     if rc == SQLITE_OK {
         Ok(())
@@ -207,7 +266,24 @@ pub fn exec_sql(conn_slot: u8, sql: &str) -> Result<QueryResult, String> {
     if sql.as_bytes().contains(&0) {
         return Err("SQL contains embedded NUL byte".to_string());
     }
+    let wal_len_before = arena_len(ArenaFile::Wal);
+    let mut mx_before = 0u32;
+    let mut nb_before = 0u32;
+    let mut rm_before = [0u32; 5];
+    let _ = unsafe {
+        anatomist_c_shm_live_marks(&mut mx_before, &mut nb_before, rm_before.as_mut_ptr(), 5)
+    };
     let rc = unsafe { anatomist_c_exec_sql(conn_slot, sql.as_ptr(), sql.len()) };
+    let wal_len_after = arena_len(ArenaFile::Wal);
+    let mut mx_after = 0u32;
+    let mut nb_after = 0u32;
+    let mut rm_after = [0u32; 5];
+    let _ = unsafe {
+        anatomist_c_shm_live_marks(&mut mx_after, &mut nb_after, rm_after.as_mut_ptr(), 5)
+    };
+    if rc == SQLITE_OK && (wal_len_after != wal_len_before || mx_after != mx_before) {
+        clear_wal_baseline();
+    }
     if rc == SQLITE_OK {
         c_last_query()
     } else {
@@ -231,6 +307,7 @@ pub fn checkpoint(mode: CheckpointMode) -> Result<CheckpointResult, String> {
     if rc != SQLITE_OK && rc != SQLITE_BUSY {
         return Err(format!("checkpoint error ({rc}): {}", c_last_error()));
     }
+    clear_wal_baseline();
     let res = CheckpointResult {
         mode,
         rc,
@@ -243,6 +320,9 @@ pub fn checkpoint(mode: CheckpointMode) -> Result<CheckpointResult, String> {
 }
 
 pub fn corrupt_byte(file: ArenaFile, offset: u32, val: u8) -> Result<(), String> {
+    if file == ArenaFile::Wal {
+        capture_wal_baseline_if_absent();
+    }
     let rc = unsafe { anatomist_c_corrupt_byte(file as u8, offset, val) };
     if rc == SQLITE_OK {
         Ok(())
@@ -251,7 +331,29 @@ pub fn corrupt_byte(file: ArenaFile, offset: u32, val: u8) -> Result<(), String>
     }
 }
 
+pub fn inject_fault(
+    kind: FaultKind,
+    frame_index: u32,
+    param1: u32,
+    param2: u32,
+) -> Result<(), String> {
+    capture_wal_baseline_if_absent();
+    let rc = unsafe { anatomist_c_inject_fault(kind as u8, frame_index, param1, param2) };
+    if rc == SQLITE_OK {
+        Ok(())
+    } else {
+        Err(format!("inject_fault failed ({rc}): {}", c_last_error()))
+    }
+}
+
+pub fn frame_checksum_diff(frame_index: u32) -> Option<FrameChecksumDiff> {
+    let wal_bytes = read_arena(ArenaFile::Wal);
+    let baseline = WAL_BASELINE.lock().unwrap_or_else(|e| e.into_inner());
+    compute_frame_checksum_diff(&wal_bytes, frame_index, baseline.as_deref())
+}
+
 pub fn truncate_wal(new_len: u32) -> Result<(), String> {
+    capture_wal_baseline_if_absent();
     let rc = unsafe { anatomist_c_truncate_wal(new_len) };
     if rc == SQLITE_OK {
         Ok(())
@@ -263,6 +365,7 @@ pub fn truncate_wal(new_len: u32) -> Result<(), String> {
 pub fn simulate_power_cut(drop_unsynced_tail_frames: u32) -> Result<(), String> {
     let rc = unsafe { anatomist_c_power_cut(drop_unsynced_tail_frames) };
     if rc == SQLITE_OK {
+        clear_wal_baseline();
         Ok(())
     } else {
         Err(format!("power_cut failed ({rc}): {}", c_last_error()))
@@ -323,6 +426,24 @@ pub fn snapshot() -> Result<EngineSnapshot, String> {
         }
     }
     let wal = decode_wal(&wal_bytes).ok();
+    let (wal_diff, break_frame_diff) = {
+        let base_guard = WAL_BASELINE.lock().unwrap_or_else(|e| e.into_inner());
+        let base = base_guard.as_deref();
+        let wdiff = base.and_then(|b| {
+            let d = diff_wal_bytes(b, &wal_bytes);
+            if d.changed_bytes > 0 {
+                Some(d)
+            } else {
+                None
+            }
+        });
+        let bdiff = wal
+            .as_ref()
+            .and_then(|w| w.first_invalid_frame)
+            .filter(|&idx| idx >= 1)
+            .and_then(|idx| compute_frame_checksum_diff(&wal_bytes, idx, base));
+        (wdiff, bdiff)
+    };
     let shm = decode_shm(&shm_bytes).ok();
 
     let mut shared = [0u32; SQLITE_SHM_NLOCK];
@@ -509,6 +630,8 @@ pub fn snapshot() -> Result<EngineSnapshot, String> {
         db_header,
         btree_pages,
         wal,
+        wal_diff,
+        break_frame_diff,
         shm,
         shm_locks: ShmLockSnapshot {
             shared_holders: shared,

@@ -42,7 +42,7 @@ Recorded on Linux x86_64 (`AMD Ryzen 7 9700X 8-Core Processor`, 16 threads, Node
 | Embedded JS WASM module (`web/dist/wal-wasm.js`, uncompressed base64) | **955,377 B (933.0 KiB)** | Base64 expansion (~1.33x) to keep CSP `connect-src 'none'` |
 | Embedded JS WASM module transfer (gzip -9 / brotli -11) | **413.3 KiB gzip / 348.0 KiB brotli** | `423,244 B` gzip · `356,359 B` brotli |
 | Application JS (`web/dist/app.js`) | **32,220 B (31.5 KiB)** | `10,707 B` gzipped (`10.5 KiB`) |
-| Stylesheet (`web/dist/styles.css`) + HTML (`web/dist/index.html`) | **17,992 B + 14,334 B** | Local offline `.woff2` fonts: `159.9 KiB` (`163,736 B`) across 8 weights |
+| Stylesheet (`web/dist/styles.css`) + HTML (`web/dist/index.html`) | **19,870 B + 14,889 B** | Local offline `.woff2` fonts: `159.9 KiB` (`163,736 B`) across 8 weights |
 
 ### Runtime CPU Latency & Verification Gates
 

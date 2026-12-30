@@ -1,4 +1,4 @@
-import { ArenaFile, ByteEditRecord, ByteSpan, EngineSnapshot } from "./types";
+import { ArenaFile, ByteEditRecord, ByteSpan, EngineSnapshot, FrameChecksumDiff } from "./types";
 import { WalEngine } from "./wasm_bridge";
 
 const WINDOW_BYTES = 128;
@@ -11,6 +11,14 @@ export interface HexLoupeState {
   dbWriteUnlocked: boolean;
   undoStack: ByteEditRecord[];
   note: string;
+}
+
+function hex32(v: number): string {
+  return "0x" + (v >>> 0).toString(16).padStart(8, "0");
+}
+
+function hex8(v: number): string {
+  return (v & 0xff).toString(16).padStart(2, "0");
 }
 
 function collectSpans(snap: EngineSnapshot, arena: ArenaFile): ByteSpan[] {
@@ -55,6 +63,231 @@ export function frameIndexForWalOffset(snap: EngineSnapshot, offset: number): nu
   return wal.frames[wal.frames.length - 1].index;
 }
 
+function buildByteDiffTable(
+  title: string,
+  baseOff: number,
+  rowAName: string,
+  rowA: number[],
+  rowBName: string,
+  rowB: number[],
+  xorBytes: number[]
+): HTMLElement {
+  const wrap = document.createElement("div");
+  wrap.className = "diff-subcard";
+  const h = document.createElement("h3");
+  h.className = "sub-head";
+  h.textContent = title;
+  wrap.append(h);
+
+  const scroll = document.createElement("div");
+  scroll.className = "table-scroll";
+  scroll.setAttribute("role", "region");
+  scroll.tabIndex = 0;
+  scroll.setAttribute("aria-label", title);
+
+  const tbl = document.createElement("table");
+  tbl.className = "data-table diff-byte-table";
+  const thead = document.createElement("thead");
+  const htr = document.createElement("tr");
+  const thRow = document.createElement("th");
+  thRow.textContent = "Row";
+  htr.append(thRow);
+  for (let i = 0; i < 8; i++) {
+    const th = document.createElement("th");
+    th.textContent = `+${baseOff + i}`;
+    htr.append(th);
+  }
+  thead.append(htr);
+
+  const tbody = document.createElement("tbody");
+  const rows: [string, number[], boolean][] = [
+    [rowAName, rowA, false],
+    [rowBName, rowB, false],
+    ["XOR", xorBytes, true],
+  ];
+  for (const [label, arr, isXor] of rows) {
+    const tr = document.createElement("tr");
+    const tdLbl = document.createElement("td");
+    tdLbl.className = "mono";
+    tdLbl.textContent = label;
+    tr.append(tdLbl);
+    for (let i = 0; i < 8; i++) {
+      const val = arr[i] ?? 0;
+      const td = document.createElement("td");
+      const hit = (xorBytes[i] ?? 0) !== 0;
+      td.className = "mono" + (hit ? (isXor ? " diff-xor-hit" : " diff-byte-hit") : "");
+      td.textContent = hex8(val);
+      tr.append(td);
+    }
+    tbody.append(tr);
+  }
+  tbl.append(thead, tbody);
+  scroll.append(tbl);
+  wrap.append(scroll);
+  return wrap;
+}
+
+function renderChecksumDiffCard(
+  diff: FrameChecksumDiff | null,
+  snap: EngineSnapshot,
+  hex: HexLoupeState,
+  onJump: () => void
+): void {
+  const card = document.getElementById("checksum-diff-card");
+  if (!card) return;
+  card.replaceChildren();
+
+  const head = document.createElement("div");
+  head.className = "panel-head";
+  const title = document.createElement("h2");
+  title.textContent = diff
+    ? `Frame ${diff.frame_index} Checksum & Salt Diff`
+    : "Byte-Level Checksum & Salt Diff";
+  const badge = document.createElement("span");
+  const isErr = diff !== null && diff.status !== "Valid";
+  badge.className = "mono small-muted" + (isErr ? " text-verm" : "");
+  badge.textContent = diff
+    ? `${diff.status} · Δ ${diff.differing_bits} checksum ${diff.differing_bits === 1 ? "bit" : "bits"}`
+    : "Select a WAL frame to inspect";
+  head.append(title, badge);
+  card.append(head);
+
+  if (!diff) {
+    const empty = document.createElement("p");
+    empty.className = "mono small-muted";
+    empty.textContent = "No WAL frames available for checksum diff inspection.";
+    card.append(empty);
+    return;
+  }
+
+  const verdict = document.createElement("div");
+  verdict.id = "diff-verdict";
+  verdict.className = "step-detail mono" + (isErr ? " alert-detail" : "");
+  verdict.textContent =
+    diff.halt_reason ??
+    "VALID: Check #1 (salt match) -> Check #2 (page_no != 0) -> Check #3 (rolling s0, s1) passed.";
+  card.append(verdict);
+
+  // 1. Rolling pipeline strip
+  const pipe = document.createElement("div");
+  pipe.className = "diff-pipeline";
+  const stages: [string, string, boolean][] = [
+    ["Seed (s0, s1)", `${hex32(diff.seed_checksum[0])} / ${hex32(diff.seed_checksum[1])}`, false],
+    ["Hdr [0..8) Mid", `${hex32(diff.header_mid_checksum[0])} / ${hex32(diff.header_mid_checksum[1])}`, false],
+    ["Expected (s0, s1)", `${hex32(diff.expected_bytes[0] << 24 | diff.expected_bytes[1] << 16 | diff.expected_bytes[2] << 8 | diff.expected_bytes[3])} / ${hex32(diff.expected_bytes[4] << 24 | diff.expected_bytes[5] << 16 | diff.expected_bytes[6] << 8 | diff.expected_bytes[7])}`, false],
+    ["Stored (s0, s1)", `${hex32(diff.stored_bytes[0] << 24 | diff.stored_bytes[1] << 16 | diff.stored_bytes[2] << 8 | diff.stored_bytes[3])} / ${hex32(diff.stored_bytes[4] << 24 | diff.stored_bytes[5] << 16 | diff.stored_bytes[6] << 8 | diff.stored_bytes[7])}`, diff.differing_bits > 0],
+    ["Hamming XOR Δ", `${diff.differing_bits} bits (s0^=${hex32(diff.s0_xor)}, s1^=${hex32(diff.s1_xor)})`, diff.differing_bits > 0],
+  ];
+  for (const [k, v, alert] of stages) {
+    const item = document.createElement("div");
+    item.className = "diff-stage" + (alert ? " alert" : "");
+    const ke = document.createElement("span");
+    ke.className = "spec-k";
+    ke.textContent = k;
+    const ve = document.createElement("span");
+    ve.className = "mono" + (alert ? " text-verm" : "");
+    ve.textContent = v;
+    item.append(ke, ve);
+    pipe.append(item);
+  }
+  card.append(pipe);
+
+  // 2 & 3. 8-byte Checksum Diff Grid (+16..+24) & 8-byte Salt Diff Grid (+8..+16)
+  const grids = document.createElement("div");
+  grids.className = "diff-grids";
+  grids.append(
+    buildByteDiffTable(
+      "Checksum Byte Diff (+16..+24)",
+      16,
+      "Stored",
+      diff.stored_bytes,
+      "Expected",
+      diff.expected_bytes,
+      diff.checksum_byte_xor
+    ),
+    buildByteDiffTable(
+      "Salt Byte Diff (+8..+16 · outside checksum)",
+      8,
+      "WAL Hdr",
+      diff.header_salt_bytes,
+      "Frame",
+      diff.frame_salt_bytes,
+      diff.salt_byte_xor
+    )
+  );
+  card.append(grids);
+
+  // 4. 512 B Sector Divergence Strip
+  const secHead = document.createElement("h3");
+  secHead.className = "sub-head";
+  secHead.textContent = `512 B Payload Sector Checkpoints (${diff.sector_checkpoints.length} sectors)`;
+  card.append(secHead);
+
+  const secStrip = document.createElement("div");
+  secStrip.className = "sector-strip";
+  const maxSectors = Math.min(diff.sector_checkpoints.length, 16);
+  for (let i = 0; i < maxSectors; i++) {
+    const sec = diff.sector_checkpoints[i];
+    const changed = sec.matches_baseline === false;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "sector-chip mono" + (changed ? " changed" : "");
+    btn.dataset.sectorIndex = String(sec.sector_index);
+    btn.textContent = changed
+      ? `S${sec.sector_index} · TORN (s0 ${hex32(sec.running_s0)})`
+      : `S${sec.sector_index} · s0 ${hex32(sec.running_s0)}`;
+    btn.title = `Sector ${sec.sector_index} [+0x${sec.byte_start.toString(16)}..+0x${sec.byte_end.toString(16)}) · running (s0=${hex32(sec.running_s0)}, s1=${hex32(sec.running_s1)})`;
+    btn.addEventListener("click", () => {
+      hex.arena = ArenaFile.Wal;
+      hex.windowStart = Math.floor(sec.byte_start / 8) * 8;
+      hex.activeSpanField = `f${diff.frame_index}.payload`;
+      hex.note = `Jumped to Frame ${diff.frame_index} Sector S${sec.sector_index} (+0x${sec.byte_start.toString(16)})`;
+      onJump();
+    });
+    secStrip.append(btn);
+  }
+  card.append(secStrip);
+
+  // 5. Mutated Byte Runs (from lazy WAL_BASELINE diff)
+  const wdiff = snap.wal_diff;
+  if (wdiff && wdiff.runs.length > 0) {
+    const runHead = document.createElement("h3");
+    runHead.className = "sub-head";
+    runHead.textContent = `Mutated WAL Byte Runs (${wdiff.changed_bytes.toLocaleString()} B changed across ${wdiff.runs.length}${wdiff.runs_truncated ? "+" : ""} runs)`;
+    card.append(runHead);
+
+    const runList = document.createElement("div");
+    runList.className = "diff-runs";
+    for (const run of wdiff.runs.slice(0, 8)) {
+      const row = document.createElement("div");
+      row.className = "diff-run-row";
+      const desc = document.createElement("span");
+      desc.className = "mono small-muted";
+      const beforeHex = run.sample_before.slice(0, 4).map(hex8).join(" ");
+      const afterHex = run.sample_after.slice(0, 4).map(hex8).join(" ");
+      desc.textContent =
+        `+0x${run.start.toString(16)}..+0x${run.end.toString(16)} (${run.len.toLocaleString()} B)` +
+        (beforeHex || afterHex ? ` · ${beforeHex || "∅"} -> ${afterHex || "∅"}` : "");
+      const jumpBtn = document.createElement("button");
+      jumpBtn.type = "button";
+      jumpBtn.className = "btn btn-sm";
+      jumpBtn.dataset.jumpHexOffset = String(run.start);
+      jumpBtn.textContent = "Jump to Hex";
+      jumpBtn.addEventListener("click", () => {
+        const walLen = snap.wal_len;
+        hex.arena = ArenaFile.Wal;
+        hex.windowStart = walLen > 0 ? Math.floor(Math.min(run.start, Math.max(0, walLen - 1)) / 8) * 8 : 0;
+        hex.activeSpanField = null;
+        hex.note = `Jumped to mutated run +0x${run.start.toString(16)}..+0x${run.end.toString(16)} (${run.len} B)`;
+        onJump();
+      });
+      row.append(desc, jumpBtn);
+      runList.append(row);
+    }
+    card.append(runList);
+  }
+}
+
 export function renderHexLoupe(
   engine: WalEngine,
   snap: EngineSnapshot,
@@ -93,9 +326,18 @@ export function renderHexLoupe(
   if (hex.windowStart >= totalLen) hex.windowStart = 0;
   hex.windowStart = Math.floor(Math.max(0, hex.windowStart) / 8) * 8;
 
+  const frames = snap.wal?.frames ?? [];
+  const activeFrame =
+    hex.arena === ArenaFile.Wal
+      ? frameIndexForWalOffset(snap, hex.windowStart) ?? selectedFrame
+      : selectedFrame;
+  const resolvedFrame =
+    activeFrame !== null && frames.some((f) => f.index === activeFrame)
+      ? activeFrame
+      : frames[0]?.index ?? null;
+
   if (frameSel) {
     frameSel.replaceChildren();
-    const frames = snap.wal?.frames ?? [];
     if (frames.length === 0) {
       const opt = document.createElement("option");
       opt.value = "0";
@@ -108,15 +350,7 @@ export function renderHexLoupe(
         opt.textContent = `Frame ${f.index} (pg ${f.page_no})`;
         frameSel.append(opt);
       }
-      const activeFrame =
-        hex.arena === ArenaFile.Wal
-          ? frameIndexForWalOffset(snap, hex.windowStart) ?? selectedFrame
-          : selectedFrame;
-      if (activeFrame !== null && frames.some((f) => f.index === activeFrame)) {
-        frameSel.value = String(activeFrame);
-      } else {
-        frameSel.value = String(frames[0].index);
-      }
+      frameSel.value = String(resolvedFrame ?? frames[0].index);
     }
   }
 
@@ -172,7 +406,7 @@ export function renderHexLoupe(
         btn.type = "button";
         btn.className = "hex-byte mono";
         btn.dataset.hexOffset = String(off);
-        btn.textContent = val.toString(16).padStart(2, "0");
+        btn.textContent = hex8(val);
 
         if (activeSpan && off >= activeSpan.start && off < activeSpan.end) btn.classList.add("span-active");
         else if (sp) btn.classList.add("span-cy");
@@ -195,7 +429,7 @@ export function renderHexLoupe(
           const next = val ^ 0x01;
           if (engine.corruptByte(hex.arena, off, next) === 0) {
             hex.undoStack.push({ file: hex.arena, offset: off, prevVal: val, nextVal: next });
-            hex.note = `Flipped bit 0 at +0x${off.toString(16)}: 0x${val.toString(16).padStart(2, "0")} -> 0x${next.toString(16).padStart(2, "0")}`;
+            hex.note = `Flipped bit 0 at +0x${off.toString(16)}: 0x${hex8(val)} -> 0x${hex8(next)}`;
             onMutate();
           }
         });
@@ -224,4 +458,7 @@ export function renderHexLoupe(
     });
     spanList.append(b);
   }
+
+  const diff = resolvedFrame !== null ? engine.frameDiff(resolvedFrame) : null;
+  renderChecksumDiffCard(diff, snap, hex, onFocusSpan);
 }

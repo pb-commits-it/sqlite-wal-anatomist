@@ -7,8 +7,9 @@
 #![allow(unsafe_code)]
 
 use crate::engine::{
-    arena_len, arena_read_into, checkpoint, close_conn, corrupt_byte, exec_sql, init_engine,
-    simulate_power_cut, snapshot, truncate_wal, CheckpointMode,
+    arena_len, arena_read_into, checkpoint, close_conn, corrupt_byte, exec_sql,
+    frame_checksum_diff, init_engine, inject_fault, simulate_power_cut, snapshot, truncate_wal,
+    CheckpointMode, FaultKind,
 };
 use crate::ArenaFile;
 use std::alloc::{alloc_zeroed, dealloc, Layout};
@@ -22,6 +23,7 @@ const ERR_BUSY: i32 = 5;
 
 thread_local! {
     static SNAPSHOT_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static DIFF_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
 fn refresh_snapshot() {
@@ -129,6 +131,58 @@ pub extern "C" fn anatomist_corrupt_byte(file: u8, offset: u32, val: u8) -> i32 
     } else {
         ERR_EXEC
     }
+}
+
+#[no_mangle]
+pub extern "C" fn anatomist_inject_fault(
+    fault_kind: u8,
+    frame_index: u32,
+    param1: u32,
+    param2: u32,
+) -> i32 {
+    let Some(kind) = FaultKind::from_u8(fault_kind) else {
+        return ERR_INVALID_ARG;
+    };
+    let res = inject_fault(kind, frame_index, param1, param2);
+    refresh_snapshot();
+    if res.is_ok() {
+        0
+    } else {
+        ERR_EXEC
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn anatomist_frame_diff_json(frame_index: u32) -> i32 {
+    let Some(diff) = frame_checksum_diff(frame_index) else {
+        DIFF_BUF.with(|buf| buf.borrow_mut().clear());
+        return ERR_INVALID_ARG;
+    };
+    let Ok(bytes) = serde_json::to_vec(&diff) else {
+        DIFF_BUF.with(|buf| buf.borrow_mut().clear());
+        return ERR_EXEC;
+    };
+    DIFF_BUF.with(|buf| {
+        *buf.borrow_mut() = bytes;
+    });
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn anatomist_frame_diff_ptr() -> *const u8 {
+    DIFF_BUF.with(|buf| {
+        let b = buf.borrow();
+        if b.is_empty() {
+            std::ptr::null()
+        } else {
+            b.as_ptr()
+        }
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn anatomist_frame_diff_len() -> usize {
+    DIFF_BUF.with(|buf| buf.borrow().len())
 }
 
 #[no_mangle]

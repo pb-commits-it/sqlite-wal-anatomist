@@ -173,6 +173,45 @@ assert.equal(ex.anatomist_close_conn(5), 0, "anatomist_close_conn releases R5 lo
 assert.equal(ex.anatomist_checkpoint(3), 0);
 assert.equal(ex.anatomist_arena_len(1), 0, "WAL resets to 0 B after R5 closes");
 
+// Test 5: R7/R8 fault injection (torn sector, salt mismatch, u32::MAX rejection) + on-demand frame_diff_json in WASM
+function readFrameDiff(frameIdx) {
+  assert.equal(ex.anatomist_frame_diff_json(frameIdx), 0, `frame_diff_json(${frameIdx}) failed`);
+  const ptr = ex.anatomist_frame_diff_ptr();
+  const len = ex.anatomist_frame_diff_len();
+  assert.ok(ptr > 0 && len > 0);
+  return JSON.parse(dec.decode(bytes().subarray(ptr, ptr + len)));
+}
+
+assert.equal(ex.anatomist_init(4096), 0);
+assert.equal(execSql(0, "CREATE TABLE ledger(id INTEGER PRIMARY KEY, label TEXT);"), 0);
+assert.equal(ex.anatomist_checkpoint(3), 0);
+for (let r = 1; r <= 4; r++) {
+  assert.equal(execSql(0, `BEGIN; INSERT INTO ledger VALUES (${r}, 'fault-row-${r}'); COMMIT;`), 0);
+}
+// Wasm32 32-bit overflow protection: u32::MAX frame & param must reject cleanly without trapping.
+assert.notEqual(ex.anatomist_inject_fault(0, 0xffffffff, 0, 1), 0, "u32::MAX frame_index must fail");
+assert.notEqual(ex.anatomist_inject_fault(0, 1, 0xffffffff, 1), 0, "u32::MAX param1 must fail");
+
+// Torn sector on Frame 4 -> ChecksumMismatch + sector 7 diverges
+assert.equal(ex.anatomist_inject_fault(1, 4, 4096 - 512, 0x00), 0, "inject 512B torn sector on F4");
+const dTorn = readFrameDiff(4);
+assert.equal(dTorn.status, "ChecksumMismatch");
+assert.ok(dTorn.differing_bits > 0);
+assert.equal(dTorn.sector_checkpoints[7].matches_baseline, false);
+
+// Salt mismatch on Frame 3 -> Check #1 SaltMismatch with 0 differing checksum bits
+assert.equal(ex.anatomist_inject_fault(3, 3, 1, 0), 0, "inject salt_1 ^= 1 on F3");
+const dSalt = readFrameDiff(3);
+assert.equal(dSalt.status, "SaltMismatch");
+assert.equal(dSalt.salt_matches, false);
+assert.equal(dSalt.differing_bits, 0);
+assert.deepEqual(dSalt.salt_byte_xor, [0, 0, 0, 1, 0, 0, 0, 0]);
+
+// Power cut recovers F1..F2 only (2 rows survive before F3 salt mismatch)
+assert.equal(ex.anatomist_simulate_power_cut(0), 0);
+assert.equal(execSql(0, "SELECT id FROM ledger ORDER BY id;"), 0);
+assert.deepEqual(readSnapshot().last_query.rows, [["1"], ["2"]]);
+
 console.log(JSON.stringify({
   ok: true,
   wasmBytes: wasmBytes.length,
@@ -180,5 +219,6 @@ console.log(JSON.stringify({
   recoveredRows: sRecovered.last_query.rows,
   busyBlockedTruncate: true,
   multiReaderSlotSharingVerified: true,
+  faultDiffVerified: true,
   walLenAfterRelease: ex.anatomist_arena_len(1),
 }, null, 2));

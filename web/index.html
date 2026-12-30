@@ -41,6 +41,7 @@
               <option value="torn-frame">Scenario: Torn Commit</option>
               <option value="reader-pin">Scenario: Pinned Reader vs TRUNCATE</option>
               <option value="multi-reader">Scenario: Multi-Reader Starvation (R1–R5)</option>
+              <option value="stale-salt">Scenario: Real Cycle Stale-Salt Tail</option>
               <option value="mid-truncate">Scenario: Mid-Frame Truncation</option>
             </select>
             <button id="btn-reset-scenario" class="btn" type="button">Reset</button>
@@ -85,10 +86,13 @@
               <button id="hex-arena-main" class="btn btn-sm" type="button" aria-pressed="false">main.db</button>
               <button id="hex-arena-shm" class="btn btn-sm" type="button" aria-pressed="false">-shm</button>
             </div>
-            <div class="tool-group">
+            <div id="fault-toolbar" class="tool-group" role="group" aria-label="WAL fault injection">
               <label class="sr-only" for="flip-frame-select">Target WAL frame</label>
               <select id="flip-frame-select" class="select-ctrl" aria-label="Target WAL frame"></select>
               <button id="btn-flip-frame" class="btn btn-sm" type="button">Flip 1 bit in Frame</button>
+              <button id="btn-inject-torn" class="btn btn-sm" type="button">Torn Sector (512 B zero tail)</button>
+              <button id="btn-inject-salt" class="btn btn-sm" type="button">Salt Mismatch (salt_1 ^= 1)</button>
+              <button id="btn-inject-zero-pg" class="btn btn-sm" type="button">Zero Page #</button>
               <button id="btn-truncate-mid" class="btn btn-sm" type="button">Truncate mid-commit</button>
               <button id="btn-hex-undo" class="btn btn-sm" type="button" disabled>Undo</button>
               <button id="btn-unlock-db" class="btn btn-sm" type="button" aria-pressed="false">Unlock Main DB writes</button>
@@ -109,6 +113,7 @@
               <div id="hex-span-list" class="span-list" role="region" tabindex="0" aria-label="Decoded struct byte spans"></div>
             </div>
           </div>
+          <div id="checksum-diff-card" class="panel-card diff-card"></div>
         </div>
 
         <div id="panel-btree" class="drawer-panel" role="tabpanel" aria-labelledby="tab-btree" hidden>

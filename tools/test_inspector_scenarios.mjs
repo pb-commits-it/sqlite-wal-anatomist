@@ -270,7 +270,77 @@ try {
   assert.match(multiReaderCheck.diffWhileR5Pinned, /SQLITE_BUSY/i);
   assert.equal(multiReaderCheck.walAfterR5Release, 0, "TRUNCATE resets WAL to 0 B after R5 commits");
 
-  console.log(JSON.stringify({ ok: true, syncCheck, hexCheck, btreeCheck, shmCheck, multiReaderCheck }, null, 2));
+  // 5. Fault injector (torn sector, salt mismatch) + byte-level Checksum Diff + Jump to Hex + real stale-salt scenario
+  const faultDiffCheck = await evalJson(`(async () => {
+    const sel = document.getElementById("scenario-select");
+    sel.value = "stale-salt";
+    sel.dispatchEvent(new Event("change"));
+    document.getElementById("tab-hex").click();
+
+    const staleHeroBottom = Math.round(document.getElementById("hero-plate").getBoundingClientRect().bottom);
+    const staleVerdict = document.getElementById("diff-verdict")?.textContent || "";
+    const staleXorHits = document.querySelectorAll("#checksum-diff-card .diff-xor-hit").length;
+
+    // Power-cut on real checkpoint rollover recovers all 7 committed rows (ignores stale tail F3..F5)
+    document.getElementById("btn-power-cut").click();
+    await new Promise((r) => setTimeout(r, 60));
+    const staleRecoveredRows = Number(document.body.dataset.recoveredRows || 0);
+
+    // Switch back to torn-frame, reset, select Frame 3, inject 512 B torn sector, verify Check #3 + Jump to Hex
+    sel.value = "torn-frame";
+    sel.dispatchEvent(new Event("change"));
+    const fSel = document.getElementById("flip-frame-select");
+    fSel.value = "3";
+    fSel.dispatchEvent(new Event("change"));
+    document.getElementById("btn-inject-torn").click();
+
+    const tornVerdict = document.getElementById("diff-verdict")?.textContent || "";
+    const tornXorHits = document.querySelectorAll("#checksum-diff-card .diff-xor-hit").length;
+    const tornSectorCount = document.querySelectorAll("#checksum-diff-card .sector-chip.changed").length;
+    const jumpBtn = document.querySelector("#checksum-diff-card [data-jump-hex-offset]");
+    const jumpOffset = jumpBtn ? Number(jumpBtn.dataset.jumpHexOffset) : -1;
+    if (jumpBtn) jumpBtn.click();
+    const winAfterJump = document.getElementById("hex-window-label")?.textContent || "";
+
+    // Inject Salt Mismatch on Frame 2 -> Check #1 SaltMismatch, recovery preserves only 1 row
+    fSel.value = "2";
+    fSel.dispatchEvent(new Event("change"));
+    document.getElementById("btn-inject-salt").click();
+    const saltVerdict = document.getElementById("diff-verdict")?.textContent || "";
+    const saltXorHits = document.querySelectorAll("#checksum-diff-card .diff-xor-hit").length;
+
+    document.getElementById("btn-power-cut").click();
+    await new Promise((r) => setTimeout(r, 60));
+    const saltRecoveredRows = Number(document.body.dataset.recoveredRows || 0);
+
+    return {
+      staleHeroBottom,
+      staleVerdict,
+      staleXorHits,
+      staleRecoveredRows,
+      tornVerdict,
+      tornXorHits,
+      tornSectorCount,
+      jumpOffset,
+      winAfterJump,
+      saltVerdict,
+      saltXorHits,
+      saltRecoveredRows,
+    };
+  })()`);
+  assert.ok(faultDiffCheck.staleHeroBottom <= 900, `stale-salt heroBottom=${faultDiffCheck.staleHeroBottom} > 900`);
+  assert.match(faultDiffCheck.staleVerdict, /Check #1.*salt/i);
+  assert.ok(faultDiffCheck.staleXorHits > 0, "stale-salt Frame 3 must highlight non-zero salt XOR bytes");
+  assert.equal(faultDiffCheck.staleRecoveredRows, 7, "stale-salt recovery must preserve all 7 committed rows");
+  assert.match(faultDiffCheck.tornVerdict, /Check #3.*checksum/i);
+  assert.ok(faultDiffCheck.tornXorHits > 0, "torn sector must highlight non-zero checksum XOR bytes");
+  assert.ok(faultDiffCheck.tornSectorCount >= 1, "torn sector must flag changed 512 B sector chip");
+  assert.ok(faultDiffCheck.jumpOffset >= 0, "mutated run Jump to Hex button must exist");
+  assert.match(faultDiffCheck.saltVerdict, /Check #1.*salt/i);
+  assert.ok(faultDiffCheck.saltXorHits > 0, "salt mismatch must highlight non-zero salt XOR bytes");
+  assert.equal(faultDiffCheck.saltRecoveredRows, 1, "salt mismatch on Frame 2 must halt recovery after Frame 1 (1 row)");
+
+  console.log(JSON.stringify({ ok: true, syncCheck, hexCheck, btreeCheck, shmCheck, multiReaderCheck, faultDiffCheck }, null, 2));
 } finally {
   await close();
   server.close();

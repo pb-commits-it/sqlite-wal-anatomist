@@ -10,6 +10,12 @@
 #define ANATOMIST_FILE_SHM  2
 #define ANATOMIST_FILE_TEMP 3
 
+#define ANATOMIST_FAULT_BIT_FLIP       0u
+#define ANATOMIST_FAULT_TORN_SECTOR    1u
+#define ANATOMIST_FAULT_TORN_TRUNCATE  2u
+#define ANATOMIST_FAULT_SALT_MISMATCH  3u
+#define ANATOMIST_FAULT_ZERO_PAGE      4u
+
 #define ANATOMIST_MAX_CONNS       6
 #define ANATOMIST_MAX_HANDLES     32
 #define ANATOMIST_MAX_TEMP_FILES  4
@@ -133,6 +139,8 @@ int      anatomist_c_exec_sql(uint8_t conn_slot, const char *sql, size_t sql_len
 int      anatomist_c_close_conn(uint8_t conn_slot);
 int      anatomist_c_checkpoint(uint8_t mode, int *out_log, int *out_ckpt);
 int      anatomist_c_corrupt_byte(uint8_t file_kind, uint32_t offset, uint8_t val);
+int      anatomist_c_inject_fault(uint8_t fault_kind, uint32_t frame_index_1based,
+                                  uint32_t param1, uint32_t param2);
 int      anatomist_c_truncate_wal(uint32_t new_len);
 int      anatomist_c_power_cut(uint32_t drop_unsynced_tail_frames);
 

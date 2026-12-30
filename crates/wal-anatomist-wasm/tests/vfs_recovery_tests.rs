@@ -1,7 +1,7 @@
 use std::sync::Mutex;
 use wal_anatomist_wasm::engine::{
-    checkpoint, close_conn, corrupt_byte, exec_sql, init_engine, memory_used, read_arena,
-    simulate_power_cut, snapshot, truncate_wal, CheckpointMode,
+    checkpoint, close_conn, corrupt_byte, exec_sql, frame_checksum_diff, init_engine, inject_fault,
+    memory_used, read_arena, simulate_power_cut, snapshot, truncate_wal, CheckpointMode, FaultKind,
 };
 use wal_anatomist_wasm::shm::READMARK_NOT_USED;
 use wal_anatomist_wasm::wal::FrameStatus;
@@ -553,4 +553,177 @@ fn close_last_connection_preserves_wal_with_no_ckpt_on_close() {
     // Reopening via exec_sql still observes the committed row in -wal.
     let q = exec_sql(0, "SELECT label FROM ledger WHERE id = 1;").expect("reopen and query");
     assert_eq!(q.rows, vec![vec![s("keep-in-wal")]]);
+}
+
+#[test]
+fn torn_sector_fault_halts_recovery_at_frame_k() {
+    let _g = lock_engine();
+    init_engine(4096).expect("init engine");
+    exec_sql(
+        0,
+        "CREATE TABLE ledger (id INTEGER PRIMARY KEY, label TEXT NOT NULL);",
+    )
+    .expect("create");
+    let _ = checkpoint(CheckpointMode::Truncate).expect("ckpt");
+
+    for r in 1..=5 {
+        exec_sql(
+            0,
+            &format!("BEGIN; INSERT INTO ledger VALUES ({r}, 'row-{r}-payload'); COMMIT;"),
+        )
+        .expect("insert row");
+    }
+
+    // Overwrite last 512 B of Frame 4 payload with 0x00 (torn sector write)
+    inject_fault(FaultKind::TornSector, 4, 4096 - 512, 0x00).expect("inject torn sector");
+    let snap = snapshot().expect("snapshot after torn sector");
+    let wal = snap.wal.as_ref().expect("wal present");
+    assert_eq!(wal.first_invalid_frame, Some(4));
+    assert_eq!(wal.frames[3].status, FrameStatus::ChecksumMismatch);
+    assert_eq!(wal.frames[4].status, FrameStatus::AfterBreak);
+
+    let bdiff = snap
+        .break_frame_diff
+        .as_ref()
+        .expect("break_frame_diff populated for Frame 4");
+    assert_eq!(bdiff.frame_index, 4);
+    assert!(bdiff.differing_bits > 0);
+    assert_eq!(bdiff.sector_checkpoints[7].matches_baseline, Some(false));
+    let wdiff = snap.wal_diff.as_ref().expect("wal_diff populated");
+    assert!(wdiff.changed_bytes > 0);
+
+    // On-demand diff works for any frame too
+    let f1_diff = frame_checksum_diff(1).expect("Frame 1 diff");
+    assert_eq!(f1_diff.status, FrameStatus::Valid);
+    assert_eq!(f1_diff.differing_bits, 0);
+
+    simulate_power_cut(0).expect("power cut recovery");
+    let rows = exec_sql(0, "SELECT id FROM ledger ORDER BY id;").expect("surviving rows");
+    assert_eq!(rows.rows, vec![vec![s("1")], vec![s("2")], vec![s("3")]]);
+}
+
+#[test]
+fn salt_mismatch_fault_halts_recovery_despite_matching_checksum() {
+    let _g = lock_engine();
+    init_engine(4096).expect("init engine");
+    exec_sql(
+        0,
+        "CREATE TABLE ledger (id INTEGER PRIMARY KEY, label TEXT);",
+    )
+    .expect("create");
+    let _ = checkpoint(CheckpointMode::Truncate).expect("ckpt");
+
+    for r in 1..=4 {
+        exec_sql(
+            0,
+            &format!("BEGIN; INSERT INTO ledger VALUES ({r}, 'salt-row-{r}'); COMMIT;"),
+        )
+        .expect("insert");
+    }
+
+    inject_fault(FaultKind::SaltMismatch, 3, 1, 0).expect("inject salt_1 ^= 1 on Frame 3");
+    let snap = snapshot().expect("snapshot after salt mismatch");
+    let wal = snap.wal.as_ref().expect("wal");
+    assert_eq!(wal.first_invalid_frame, Some(3));
+    assert_eq!(wal.frames[2].status, FrameStatus::SaltMismatch);
+    assert_eq!(
+        wal.frames[2].stored_checksum, wal.frames[2].expected_checksum,
+        "salt fields at [+8..+16) are excluded from SQLite rolling (s0, s1) checksum"
+    );
+    let bdiff = snap.break_frame_diff.as_ref().expect("break_frame_diff");
+    assert_eq!(bdiff.differing_bits, 0);
+    assert!(!bdiff.salt_matches);
+    assert_eq!(bdiff.salt_byte_xor, [0, 0, 0, 1, 0, 0, 0, 0]);
+
+    simulate_power_cut(0).expect("recover");
+    let rows = exec_sql(0, "SELECT id FROM ledger ORDER BY id;").expect("query");
+    assert_eq!(rows.rows, vec![vec![s("1")], vec![s("2")]]);
+}
+
+#[test]
+fn natural_checkpoint_cycle_produces_real_stale_salt_tail() {
+    let _g = lock_engine();
+    init_engine(4096).expect("init engine");
+    exec_sql(
+        0,
+        "CREATE TABLE ledger (id INTEGER PRIMARY KEY, label TEXT);",
+    )
+    .expect("create");
+    let _ = checkpoint(CheckpointMode::Truncate).expect("ckpt");
+
+    for r in 1..=5 {
+        exec_sql(
+            0,
+            &format!("BEGIN; INSERT INTO ledger VALUES ({r}, 'gen0-{r}'); COMMIT;"),
+        )
+        .expect("gen0 insert");
+    }
+    let p = checkpoint(CheckpointMode::Passive).expect("passive backfill all 5 frames");
+    assert_eq!(p.checkpointed_frames, 5);
+
+    // Next commits wrap WAL back to Frame 1 with salt_1+1 & new salt_2, leaving stale F3..F5 tail.
+    exec_sql(0, "BEGIN; INSERT INTO ledger VALUES (6, 'gen1-6'); COMMIT;").expect("gen1-6");
+    exec_sql(0, "BEGIN; INSERT INTO ledger VALUES (7, 'gen1-7'); COMMIT;").expect("gen1-7");
+
+    let snap = snapshot().expect("snapshot with natural stale-salt tail");
+    let wal = snap.wal.as_ref().expect("wal");
+    assert_eq!(snap.wal_len, 32 + 5 * 4120);
+    assert_eq!(snap.isolation.mx_frame, 2);
+    assert_eq!(wal.first_invalid_frame, Some(3));
+    assert_eq!(wal.frames[0].status, FrameStatus::Valid);
+    assert_eq!(wal.frames[1].status, FrameStatus::Valid);
+    assert_eq!(wal.frames[2].status, FrameStatus::SaltMismatch);
+    assert_eq!(wal.frames[3].status, FrameStatus::AfterBreak);
+
+    simulate_power_cut(0).expect("recover natural stale-salt tail");
+    let rows = exec_sql(0, "SELECT count(*) FROM ledger;").expect("count");
+    assert_eq!(rows.rows, vec![vec![s("7")]]);
+}
+
+#[test]
+fn inject_fault_enforces_strict_r7_validation_and_noop_guards() {
+    let _g = lock_engine();
+    init_engine(4096).expect("init engine");
+    // Empty WAL must reject any fault injection.
+    assert!(inject_fault(FaultKind::BitFlip, 1, 0, 1).is_err());
+
+    exec_sql(
+        0,
+        "CREATE TABLE ledger (id INTEGER PRIMARY KEY, label TEXT);",
+    )
+    .expect("create");
+    let _ = checkpoint(CheckpointMode::Truncate).expect("ckpt");
+    exec_sql(0, "BEGIN; INSERT INTO ledger VALUES (1, 'ok'); COMMIT;").expect("f1");
+
+    // Out-of-bounds & wasm32 overflow-prone frame indices
+    assert!(inject_fault(FaultKind::BitFlip, 0, 0, 1).is_err());
+    assert!(inject_fault(FaultKind::BitFlip, u32::MAX, 0, 1).is_err());
+    assert!(inject_fault(FaultKind::BitFlip, 2, 0, 1).is_err());
+
+    // Strict per-fault parameter bounds
+    assert!(inject_fault(FaultKind::BitFlip, 1, 0, 0).is_err());
+    assert!(inject_fault(FaultKind::BitFlip, 1, 0, 256).is_err());
+    assert!(inject_fault(FaultKind::BitFlip, 1, 4120, 1).is_err());
+    assert!(inject_fault(FaultKind::BitFlip, 1, u32::MAX, 1).is_err());
+    assert!(inject_fault(FaultKind::TornSector, 1, 4096, 0).is_err());
+    assert!(inject_fault(FaultKind::TornSector, 1, 0, 256).is_err());
+    assert!(inject_fault(FaultKind::TornTruncate, 1, 4096, 0).is_err());
+    assert!(inject_fault(FaultKind::TornTruncate, 1, 100, 1).is_err());
+    assert!(inject_fault(FaultKind::SaltMismatch, 1, 0, 0).is_err());
+    assert!(inject_fault(FaultKind::ZeroPage, 1, 1, 0).is_err());
+    assert!(inject_fault(FaultKind::ZeroPage, 1, 0, 1).is_err());
+
+    // No-op mutation guard: first ZeroPage succeeds; second ZeroPage on same frame is a no-op -> error!
+    inject_fault(FaultKind::ZeroPage, 1, 0, 0).expect("first ZeroPage mutates page_no");
+    assert!(
+        inject_fault(FaultKind::ZeroPage, 1, 0, 0).is_err(),
+        "second ZeroPage is a 0-byte no-op and must be rejected"
+    );
+
+    // TornSector with same fill byte twice -> second call is a 0-byte no-op -> error!
+    inject_fault(FaultKind::TornSector, 1, 4096 - 512, 0xAA).expect("first TornSector 0xAA");
+    assert!(
+        inject_fault(FaultKind::TornSector, 1, 4096 - 512, 0xAA).is_err(),
+        "second identical TornSector is a 0-byte no-op and must be rejected"
+    );
 }

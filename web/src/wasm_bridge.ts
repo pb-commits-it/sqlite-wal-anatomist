@@ -1,4 +1,4 @@
-import { ArenaFile, CheckpointMode, EngineSnapshot } from "./types";
+import { ArenaFile, CheckpointMode, EngineSnapshot, FaultKind, FrameChecksumDiff } from "./types";
 
 interface WasmExports {
   memory: WebAssembly.Memory;
@@ -9,6 +9,10 @@ interface WasmExports {
   anatomist_close_conn(connSlot: number): number;
   anatomist_checkpoint(mode: number): number;
   anatomist_corrupt_byte(file: number, offset: number, val: number): number;
+  anatomist_inject_fault(faultKind: number, frameIndex: number, param1: number, param2: number): number;
+  anatomist_frame_diff_json(frameIndex: number): number;
+  anatomist_frame_diff_ptr(): number;
+  anatomist_frame_diff_len(): number;
   anatomist_truncate_wal(newLen: number): number;
   anatomist_simulate_power_cut(dropTailFrames: number): number;
   anatomist_snapshot_json_ptr(): number;
@@ -160,6 +164,21 @@ export class WalEngine {
 
   corruptByte(file: ArenaFile, offset: number, val: number): number {
     return this.ex.anatomist_corrupt_byte(file, offset, val & 0xff);
+  }
+
+  injectFault(kind: FaultKind, frameIndex: number, param1: number, param2: number): number {
+    return this.ex.anatomist_inject_fault(kind, frameIndex >>> 0, param1 >>> 0, param2 >>> 0);
+  }
+
+  frameDiff(frameIndex: number): FrameChecksumDiff | null {
+    if (frameIndex < 1) return null;
+    const rc = this.ex.anatomist_frame_diff_json(frameIndex >>> 0);
+    if (rc !== 0) return null;
+    const ptr = this.ex.anatomist_frame_diff_ptr();
+    const len = this.ex.anatomist_frame_diff_len();
+    if (ptr === 0 || len === 0) return null;
+    const raw = this.memU8().subarray(ptr, ptr + len);
+    return JSON.parse(this.dec.decode(raw)) as FrameChecksumDiff;
   }
 
   truncateWal(newLen: number): number {

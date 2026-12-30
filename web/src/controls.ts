@@ -1,7 +1,7 @@
 import { HexLoupeState } from "./render_hex";
 import { CheckpointDiffEntry } from "./render_shm";
 import { executePowerCutRecovery, ScenarioRunState } from "./scenarios";
-import { ArenaFile, CheckpointMode, ScenarioId } from "./types";
+import { ArenaFile, CheckpointMode, FaultKind, ScenarioId } from "./types";
 import { WalEngine } from "./wasm_bridge";
 
 export interface ControllerCtx {
@@ -119,6 +119,91 @@ export function bindControls(ctx: ControllerCtx): void {
       hex.activeSpanField = `f${fIdx}.payload`;
       hex.note = `Flipped 1 bit in Frame ${fIdx} (+0x${off.toString(16)})`;
       ctx.setState({ ...ctx.getState(), banner: `Flipped 1 bit in Frame ${fIdx} · ChecksumMismatch live`, bannerAlert: true, snapshot: engine.snapshot() });
+      ctx.renderAll();
+    }
+  });
+
+  const targetFrameIndex = (): number => {
+    const sel = document.getElementById("flip-frame-select") as HTMLSelectElement | null;
+    const fIdx = Number(sel?.value || 1);
+    return Number.isInteger(fIdx) && fIdx >= 1 ? fIdx : 1;
+  };
+
+  document.getElementById("btn-inject-torn")?.addEventListener("click", () => {
+    const fIdx = targetFrameIndex();
+    const cur = ctx.getState();
+    const wal = cur.snapshot.wal;
+    const f = wal?.frames.find((x) => x.index === fIdx);
+    if (!wal || !f) return;
+    const prefix = Math.max(0, wal.header.page_size - 512);
+    let fill = 0x00;
+    let rc = engine.injectFault(FaultKind.TornSector, fIdx, prefix, fill);
+    if (rc !== 0) {
+      fill = 0xff;
+      rc = engine.injectFault(FaultKind.TornSector, fIdx, prefix, fill);
+    }
+    const nextSnap = engine.snapshot();
+    if (rc === 0) {
+      hex.undoStack = [];
+      hex.arena = ArenaFile.Wal;
+      hex.windowStart = f.file_offset + 24 + prefix;
+      hex.activeSpanField = `f${fIdx}.payload`;
+      hex.note = `Injected 512 B torn sector (0x${fill.toString(16).padStart(2, "0")}) in Frame ${fIdx} (+0x${(f.file_offset + 24 + prefix).toString(16)})`;
+      ctx.setState({
+        ...cur,
+        banner: `Injected 512 B torn sector in Frame ${fIdx} · Check #3 ChecksumMismatch live`,
+        bannerAlert: true,
+        snapshot: nextSnap,
+      });
+      ctx.setScrubIndex(Math.max(0, nextSnap.vfs_events.length - 1));
+      ctx.renderAll();
+    }
+  });
+
+  document.getElementById("btn-inject-salt")?.addEventListener("click", () => {
+    const fIdx = targetFrameIndex();
+    const cur = ctx.getState();
+    const f = cur.snapshot.wal?.frames.find((x) => x.index === fIdx);
+    if (!f) return;
+    const rc = engine.injectFault(FaultKind.SaltMismatch, fIdx, 1, 0);
+    const nextSnap = engine.snapshot();
+    if (rc === 0) {
+      hex.undoStack = [];
+      hex.arena = ArenaFile.Wal;
+      hex.windowStart = f.file_offset;
+      hex.activeSpanField = `f${fIdx}.salts`;
+      hex.note = `Injected salt_1 ^= 1 in Frame ${fIdx} (+0x${(f.file_offset + 8).toString(16)}) — checksum untouched, Check #1 halts recovery`;
+      ctx.setState({
+        ...cur,
+        banner: `Injected salt_1 ^= 1 in Frame ${fIdx} · Check #1 SaltMismatch live (rolling checksum still matches)`,
+        bannerAlert: true,
+        snapshot: nextSnap,
+      });
+      ctx.setScrubIndex(Math.max(0, nextSnap.vfs_events.length - 1));
+      ctx.renderAll();
+    }
+  });
+
+  document.getElementById("btn-inject-zero-pg")?.addEventListener("click", () => {
+    const fIdx = targetFrameIndex();
+    const cur = ctx.getState();
+    const f = cur.snapshot.wal?.frames.find((x) => x.index === fIdx);
+    if (!f) return;
+    const rc = engine.injectFault(FaultKind.ZeroPage, fIdx, 0, 0);
+    const nextSnap = engine.snapshot();
+    if (rc === 0) {
+      hex.undoStack = [];
+      hex.arena = ArenaFile.Wal;
+      hex.windowStart = f.file_offset;
+      hex.activeSpanField = `f${fIdx}.page_no`;
+      hex.note = `Zeroed page_no in Frame ${fIdx} (+0x${f.file_offset.toString(16)}) — Check #2 halts walDecodeFrame`;
+      ctx.setState({
+        ...cur,
+        banner: `Zeroed page_no in Frame ${fIdx} · Check #2 ZeroPage halt live`,
+        bannerAlert: true,
+        snapshot: nextSnap,
+      });
+      ctx.setScrubIndex(Math.max(0, nextSnap.vfs_events.length - 1));
       ctx.renderAll();
     }
   });

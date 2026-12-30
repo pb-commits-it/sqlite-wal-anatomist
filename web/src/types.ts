@@ -11,6 +11,14 @@ export const enum CheckpointMode {
   Truncate = 3,
 }
 
+export const enum FaultKind {
+  BitFlip = 0,
+  TornSector = 1,
+  TornTruncate = 2,
+  SaltMismatch = 3,
+  ZeroPage = 4,
+}
+
 export interface ByteSpan {
   start: number;
   end: number;
@@ -95,7 +103,52 @@ export interface WalFrame {
   stored_checksum: [number, number];
   expected_checksum: [number, number];
   status: FrameStatus;
+  halt_reason?: string | null;
   spans: ByteSpan[];
+}
+
+export interface SectorChecksumPoint {
+  sector_index: number;
+  byte_start: number;
+  byte_end: number;
+  running_s0: number;
+  running_s1: number;
+  matches_baseline: boolean | null;
+}
+
+export interface FrameChecksumDiff {
+  frame_index: number;
+  status: FrameStatus;
+  seed_checksum: [number, number];
+  header_mid_checksum: [number, number];
+  stored_bytes: number[];
+  expected_bytes: number[];
+  checksum_byte_xor: number[];
+  s0_xor: number;
+  s1_xor: number;
+  differing_bits: number;
+  header_salt_bytes: number[];
+  frame_salt_bytes: number[];
+  salt_byte_xor: number[];
+  salt_matches: boolean;
+  sector_checkpoints: SectorChecksumPoint[];
+  halt_reason: string | null;
+}
+
+export interface ByteDiffRun {
+  start: number;
+  end: number;
+  len: number;
+  sample_before: number[];
+  sample_after: number[];
+}
+
+export interface WalByteDiffSummary {
+  baseline_len: number;
+  current_len: number;
+  changed_bytes: number;
+  runs: ByteDiffRun[];
+  runs_truncated: boolean;
 }
 
 export interface WalFileDecoded {
@@ -216,6 +269,8 @@ export interface EngineSnapshot {
   db_header: DbHeader | null;
   btree_pages: BTreePageDecoded[];
   wal: WalFileDecoded | null;
+  wal_diff: WalByteDiffSummary | null;
+  break_frame_diff: FrameChecksumDiff | null;
   shm: ShmDecoded | null;
   shm_locks: ShmLockSnapshot;
   isolation: SnapshotIsolationSummary;
@@ -233,4 +288,4 @@ export interface ByteEditRecord {
   nextVal: number;
 }
 
-export type ScenarioId = "torn-frame" | "reader-pin" | "multi-reader" | "mid-truncate";
+export type ScenarioId = "torn-frame" | "reader-pin" | "multi-reader" | "stale-salt" | "mid-truncate";

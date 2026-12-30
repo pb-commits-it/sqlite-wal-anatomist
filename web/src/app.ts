@@ -70,7 +70,7 @@ function initTabs(): void {
 
 function initialScenarioFromUrl(): ScenarioId {
   const s = new URLSearchParams(window.location.search).get("scenario");
-  if (s === "reader-pin" || s === "multi-reader" || s === "mid-truncate") return s;
+  if (s === "reader-pin" || s === "multi-reader" || s === "stale-salt" || s === "mid-truncate") return s;
   return "torn-frame";
 }
 
@@ -93,11 +93,29 @@ async function boot(): Promise<void> {
       ? [{ file: ArenaFile.Wal, offset: s.stagedFlipOffset, prevVal: s.stagedFlipOrig, nextVal: s.stagedFlipOrig ^ 0x01 }]
       : [];
 
-  const initF4Off = state.snapshot.wal?.frames[3]?.file_offset ?? 0;
+  const initialFocus = (s: ScenarioRunState) => {
+    const breakIdx = s.snapshot.wal?.first_invalid_frame ?? null;
+    if (s.stagedFlipOffset !== null) {
+      const f4 = s.snapshot.wal?.frames[3];
+      return { win: f4?.file_offset ?? 0, span: "f4.cksum" };
+    }
+    if (breakIdx !== null && breakIdx >= 1) {
+      const bf = s.snapshot.wal?.frames.find((x) => x.index === breakIdx);
+      if (bf) {
+        return {
+          win: bf.file_offset,
+          span: bf.status === "SaltMismatch" ? `f${bf.index}.salts` : `f${bf.index}.cksum`,
+        };
+      }
+    }
+    return { win: 0, span: "wal.magic" };
+  };
+
+  const initLoc = initialFocus(state);
   const hex: HexLoupeState = {
     arena: ArenaFile.Wal,
-    windowStart: state.stagedFlipOffset !== null ? initF4Off : 0,
-    activeSpanField: state.stagedFlipOffset !== null ? "f4.cksum" : "wal.magic",
+    windowStart: initLoc.win,
+    activeSpanField: initLoc.span,
     stagedWalOffset: state.stagedFlipOffset,
     dbWriteUnlocked: false,
     undoStack: initialUndoStack(state),
@@ -182,9 +200,9 @@ async function boot(): Promise<void> {
     selectedFrame = state.snapshot.wal?.first_invalid_frame ?? 1;
     scrubIndex = Math.max(0, state.snapshot.vfs_events.length - 1);
     hex.arena = ArenaFile.Wal;
-    const f4Off = state.snapshot.wal?.frames[3]?.file_offset ?? 0;
-    hex.windowStart = state.stagedFlipOffset !== null ? f4Off : 0;
-    hex.activeSpanField = state.stagedFlipOffset !== null ? "f4.cksum" : "wal.magic";
+    const loc = initialFocus(state);
+    hex.windowStart = loc.win;
+    hex.activeSpanField = loc.span;
     hex.stagedWalOffset = state.stagedFlipOffset;
     hex.dbWriteUnlocked = false;
     hex.undoStack = initialUndoStack(state);

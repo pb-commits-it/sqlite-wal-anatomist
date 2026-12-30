@@ -191,6 +191,141 @@ int anatomist_c_corrupt_byte(uint8_t file_kind, uint32_t offset, uint8_t val) {
   return SQLITE_OK;
 }
 
+static void wal_write_byte_mirrored(size_t off, uint8_t val) {
+  g_arena.wal.work_data[off] = val;
+  if (g_arena.wal.sync_data != NULL && off < g_arena.wal.sync_len) {
+    g_arena.wal.sync_data[off] = val;
+  }
+}
+
+int anatomist_c_inject_fault(uint8_t fault_kind, uint32_t frame_index_1based,
+                             uint32_t param1, uint32_t param2) {
+  /* R7 validation contract: validate WAL header, 64-bit/division frame bounds,
+   * strict per-fault parameter ranges, and non-zero mutation before touching g_arena. */
+  if (g_arena.wal.work_data == NULL || g_arena.wal.work_len < 32u) {
+    anatomist_set_error("WAL header missing (< 32 B)");
+    return SQLITE_RANGE;
+  }
+  uint32_t magic = anatomist_read_u32_be(g_arena.wal.work_data);
+  if (magic != 0x377f0682u && magic != 0x377f0683u) {
+    anatomist_set_error("invalid WAL magic");
+    return SQLITE_MISUSE;
+  }
+  uint32_t wal_pg = anatomist_read_u32_be(g_arena.wal.work_data + 8);
+  if (wal_pg < 512u || wal_pg > 65536u || (wal_pg & (wal_pg - 1u)) != 0u) {
+    anatomist_set_error("invalid WAL page_size");
+    return SQLITE_MISUSE;
+  }
+
+  uint64_t stride = 24ULL + (uint64_t)wal_pg;
+  uint64_t work_len64 = (uint64_t)g_arena.wal.work_len;
+  uint64_t total_frames = (work_len64 - 32ULL) / stride;
+  if (frame_index_1based < 1u || (uint64_t)frame_index_1based > total_frames) {
+    anatomist_set_error("frame index out of bounds");
+    return SQLITE_RANGE;
+  }
+  uint64_t frame_off = 32ULL + ((uint64_t)(frame_index_1based - 1u) * stride);
+  if (frame_off + stride > work_len64) {
+    anatomist_set_error("frame range exceeds WAL length");
+    return SQLITE_RANGE;
+  }
+
+  uint32_t mutated_bytes = 0u;
+  if (fault_kind == ANATOMIST_FAULT_BIT_FLIP) {
+    if ((uint64_t)param1 >= stride || param2 < 1u || param2 > 0xFFu) {
+      anatomist_set_error("invalid BIT_FLIP parameters");
+      return SQLITE_MISUSE;
+    }
+    size_t off = (size_t)(frame_off + (uint64_t)param1);
+    uint8_t next = (uint8_t)(g_arena.wal.work_data[off] ^ (uint8_t)param2);
+    wal_write_byte_mirrored(off, next);
+    mutated_bytes = 1u;
+  } else if (fault_kind == ANATOMIST_FAULT_TORN_SECTOR) {
+    if (param1 >= wal_pg || param2 > 0xFFu) {
+      anatomist_set_error("invalid TORN_SECTOR parameters");
+      return SQLITE_MISUSE;
+    }
+    uint8_t fill = (uint8_t)param2;
+    size_t start = (size_t)(frame_off + 24ULL + (uint64_t)param1);
+    size_t end = (size_t)(frame_off + stride);
+    for (size_t off = start; off < end; off++) {
+      if (g_arena.wal.work_data[off] != fill) {
+        mutated_bytes++;
+      }
+    }
+    if (mutated_bytes == 0u) {
+      anatomist_set_error("fault injection produced 0 changed bytes (no-op)");
+      return SQLITE_RANGE;
+    }
+    for (size_t off = start; off < end; off++) {
+      wal_write_byte_mirrored(off, fill);
+    }
+  } else if (fault_kind == ANATOMIST_FAULT_TORN_TRUNCATE) {
+    if (param1 >= wal_pg || param2 != 0u) {
+      anatomist_set_error("invalid TORN_TRUNCATE parameters");
+      return SQLITE_MISUSE;
+    }
+    uint64_t new_len = frame_off + 24ULL + (uint64_t)param1;
+    if (new_len >= work_len64) {
+      anatomist_set_error("TORN_TRUNCATE length is not shorter than WAL");
+      return SQLITE_RANGE;
+    }
+    mutated_bytes = (uint32_t)(work_len64 - new_len);
+    int trc = anatomist_buf_truncate(&g_arena.wal, new_len);
+    if (trc != SQLITE_OK) {
+      anatomist_set_error("WAL truncate failed during fault injection");
+      return trc;
+    }
+    if (g_arena.wal.sync_len > (size_t)new_len) {
+      g_arena.wal.sync_len = (size_t)new_len;
+    }
+  } else if (fault_kind == ANATOMIST_FAULT_SALT_MISMATCH) {
+    if ((param1 | param2) == 0u) {
+      anatomist_set_error("SALT_MISMATCH requires non-zero XOR mask");
+      return SQLITE_MISUSE;
+    }
+    size_t s1_off = (size_t)(frame_off + 8ULL);
+    size_t s2_off = (size_t)(frame_off + 12ULL);
+    uint32_t s1 = anatomist_read_u32_be(g_arena.wal.work_data + s1_off) ^ param1;
+    uint32_t s2 = anatomist_read_u32_be(g_arena.wal.work_data + s2_off) ^ param2;
+    uint8_t next_salts[8] = {
+      (uint8_t)(s1 >> 24), (uint8_t)(s1 >> 16), (uint8_t)(s1 >> 8), (uint8_t)s1,
+      (uint8_t)(s2 >> 24), (uint8_t)(s2 >> 16), (uint8_t)(s2 >> 8), (uint8_t)s2
+    };
+    for (size_t i = 0; i < 8u; i++) {
+      if (g_arena.wal.work_data[s1_off + i] != next_salts[i]) {
+        mutated_bytes++;
+      }
+      wal_write_byte_mirrored(s1_off + i, next_salts[i]);
+    }
+  } else if (fault_kind == ANATOMIST_FAULT_ZERO_PAGE) {
+    if (param1 != 0u || param2 != 0u) {
+      anatomist_set_error("ZERO_PAGE requires param1=0 and param2=0");
+      return SQLITE_MISUSE;
+    }
+    size_t pg_off = (size_t)frame_off;
+    for (size_t i = 0; i < 4u; i++) {
+      if (g_arena.wal.work_data[pg_off + i] != 0u) {
+        mutated_bytes++;
+      }
+    }
+    if (mutated_bytes == 0u) {
+      anatomist_set_error("fault injection produced 0 changed bytes (no-op)");
+      return SQLITE_RANGE;
+    }
+    for (size_t i = 0; i < 4u; i++) {
+      wal_write_byte_mirrored(pg_off + i, 0u);
+    }
+  } else {
+    anatomist_set_error("invalid fault kind");
+    return SQLITE_MISUSE;
+  }
+
+  uint32_t detail = ((uint32_t)fault_kind << 16) | (frame_index_1based & 0xffffu);
+  anatomist_log_event(ANATOMIST_FILE_WAL, "inject_fault", (uint32_t)frame_off, mutated_bytes, detail, SQLITE_OK);
+  return SQLITE_OK;
+}
+
 int anatomist_c_truncate_wal(uint32_t new_len) {
   if (new_len > ANATOMIST_MAX_WAL_BYTES) {
     anatomist_set_error("truncate size exceeds arena limit");
