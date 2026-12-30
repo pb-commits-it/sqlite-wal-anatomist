@@ -92,11 +92,39 @@ try {
   assert.ok(afterSql.scrubberMax >= 15, `Syscall scrubber should span >= 15 VFS events, got ${afterSql.scrubberMax}`);
   assert.match(afterSql.scrubberDetail, /xOpen|xRead|xWrite|xSync|xShm/);
 
+  // Verify v0.2 URL-addressable scenarios (?scenario=multi-reader & ?scenario=stale-salt) boot cleanly in dark mode
+  const extraScenarios = {};
+  for (const scen of ["multi-reader", "stale-salt"]) {
+    await page.send("Page.navigate", { url: `${baseUrl}/?theme=dark&still=1&scenario=${scen}` });
+    await evalJson(`new Promise((resolve, reject) => {
+      const deadline = Date.now() + 10000;
+      const poll = () => {
+        if (document.body?.dataset?.wasmReady === "1") return resolve(true);
+        if (Date.now() > deadline) return reject(new Error("WASM ready timeout for ${scen}"));
+        setTimeout(poll, 30);
+      };
+      poll();
+    })`);
+    const s = await evalJson(`({
+      theme: document.documentElement.getAttribute("data-theme"),
+      selectedScenario: document.getElementById("scenario-select")?.value || "",
+      overflowPx: Math.max(0, document.documentElement.scrollWidth - window.innerWidth),
+      heroBottom: Math.round(document.getElementById("hero-plate").getBoundingClientRect().bottom),
+      frameCount: document.querySelectorAll("[data-wal-frame]").length,
+    })`);
+    assert.equal(s.theme, "dark");
+    assert.equal(s.selectedScenario, scen);
+    assert.equal(s.overflowPx, 0, `${scen} dark overflow: ${s.overflowPx}px`);
+    assert.ok(s.heroBottom <= 900, `${scen} dark heroBottom=${s.heroBottom} > 900`);
+    assert.ok(s.frameCount >= 3, `${scen} expected >= 3 frames, got ${s.frameCount}`);
+    extraScenarios[scen] = s;
+  }
+
   assert.equal(consoleErrors.length, 0, `Console errors: ${JSON.stringify(consoleErrors)}`);
   assert.equal(extReqs.length, 0, `External requests: ${JSON.stringify(extReqs)}`);
   assert.equal(fetchReqs.length, 0, `connect-src 'none' expects 0 fetch/XHR, saw ${JSON.stringify(fetchReqs)}`);
 
-  console.log(JSON.stringify({ ok: true, initial, afterCut, afterSql, consoleErrors: 0, extReqs: 0, fetchReqs: 0 }, null, 2));
+  console.log(JSON.stringify({ ok: true, initial, afterCut, afterSql, extraScenarios, consoleErrors: 0, extReqs: 0, fetchReqs: 0 }, null, 2));
 } finally {
   await close();
   server.close();
