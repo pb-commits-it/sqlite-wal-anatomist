@@ -2,10 +2,16 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
+import { fileURLToPath } from "node:url";
 
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const WASM_PATH = path.resolve(process.argv[2] || "dist/wal_anatomist.wasm");
 const METRICS_PATH = path.resolve("web/dist/bundle-metrics.json");
+const SAMPLE_DB_PATH = path.join(REPO_ROOT, "crates", "wal-anatomist-wasm", "tests", "fixtures", "sample.db");
+const SAMPLE_WAL_PATH = path.join(REPO_ROOT, "crates", "wal-anatomist-wasm", "tests", "fixtures", "sample.db-wal");
 const wasmBytes = fs.readFileSync(WASM_PATH);
+const sampleDb = fs.readFileSync(SAMPLE_DB_PATH);
+const sampleWal = fs.readFileSync(SAMPLE_WAL_PATH);
 const enc = new TextEncoder();
 
 function makeWasi(getMem) {
@@ -68,6 +74,8 @@ for (let i = 0; i < 20; i++) {
 const recover5Times = [];
 const recover50Times = [];
 const commitTimes = [];
+const fourModeTimes = [];
+const fixtureImportTimes = [];
 
 for (let i = 0; i < 20; i++) {
   sharedEx.anatomist_init(4096);
@@ -102,6 +110,36 @@ for (let i = 0; i < 20; i++) {
   recover50Times.push(performance.now() - tr0);
 }
 
+// v0.2 benchmark 1: full 4-mode side-by-side checkpoint comparator (n = 20)
+for (let i = 0; i < 20; i++) {
+  const t0 = performance.now();
+  for (const mode of [0, 1, 2, 3]) {
+    sharedEx.anatomist_init(4096);
+    execSql(sharedEx, 0, "CREATE TABLE ledger(id INTEGER PRIMARY KEY, account TEXT, amount INT);");
+    sharedEx.anatomist_checkpoint_on(5, 3);
+    for (let r = 1; r <= 4; r++) {
+      execSql(sharedEx, 0, `BEGIN; INSERT INTO ledger VALUES (${r}, 'cmp-${r}', ${r * 50}); COMMIT;`);
+    }
+    execSql(sharedEx, 1, "BEGIN; SELECT count(*) FROM ledger;");
+    sharedEx.anatomist_checkpoint_on(5, mode);
+  }
+  fourModeTimes.push(performance.now() - t0);
+}
+
+// v0.2 benchmark 2: local fixture import + walIndexRecover() + quick_check (n = 20)
+for (let i = 0; i < 20; i++) {
+  const dbPtr = sharedEx.anatomist_alloc(sampleDb.length);
+  const walPtr = sharedEx.anatomist_alloc(sampleWal.length);
+  new Uint8Array(sharedEx.memory.buffer).set(sampleDb, dbPtr);
+  new Uint8Array(sharedEx.memory.buffer).set(sampleWal, walPtr);
+  const t0 = performance.now();
+  const rc = sharedEx.anatomist_import_arena(dbPtr, sampleDb.length, walPtr, sampleWal.length, 1);
+  fixtureImportTimes.push(performance.now() - t0);
+  sharedEx.anatomist_dealloc(walPtr, sampleWal.length);
+  sharedEx.anatomist_dealloc(dbPtr, sampleDb.length);
+  if (rc !== 0) throw new Error(`fixture import failed rc=${rc}`);
+}
+
 const bundleMetrics = fs.existsSync(METRICS_PATH) ? JSON.parse(fs.readFileSync(METRICS_PATH, "utf8")) : null;
 console.log(JSON.stringify({
   measuredAtUtc: new Date().toISOString(),
@@ -114,4 +152,6 @@ console.log(JSON.stringify({
   singleCommitAndDecode: stats(commitTimes),
   powerCutRecover5FramesTorn: stats(recover5Times),
   powerCutRecover50Frames: stats(recover50Times),
+  fourModeCheckpointCompare: stats(fourModeTimes),
+  fixtureImportAndRecover: stats(fixtureImportTimes),
 }, null, 2));

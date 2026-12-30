@@ -521,6 +521,50 @@ runTest("T8", "README.md verification prerequisites, build_wasm.sh CARGO_TARGET_
   );
 });
 
+runTest("T9", "Offline verify scripts, air-gap docs, and resilient standalone .wasm size parity (±16 KiB)", () => {
+  for (const rel of ["scripts/verify.sh", "scripts/build_wasm.sh", "scripts/install_toolchain.sh"]) {
+    const src = fs.readFileSync(path.join(REPO_ROOT, rel), "utf8");
+    assert.ok(src.includes("--offline"), `${rel} must support --offline flag`);
+    assert.ok(src.includes("ANATOMIST_OFFLINE"), `${rel} must honor ANATOMIST_OFFLINE`);
+  }
+  const installSrc = fs.readFileSync(path.join(REPO_ROOT, "scripts", "install_toolchain.sh"), "utf8");
+  const dlIdx = installSrc.indexOf("download_verified()");
+  const curlIdx = installSrc.indexOf("curl -fsSL");
+  assert.ok(dlIdx >= 0 && curlIdx > dlIdx, "install_toolchain.sh must define download_verified() wrapping curl");
+  const dlBlock = installSrc.slice(dlIdx, curlIdx);
+  assert.ok(
+    dlBlock.includes("ANATOMIST_OFFLINE"),
+    "install_toolchain.sh download_verified() must guard curl behind ANATOMIST_OFFLINE check"
+  );
+
+  const readme = fs.readFileSync(README_PATH, "utf8");
+  assert.ok(
+    readme.includes("./scripts/verify.sh --offline"),
+    "README.md must document './scripts/verify.sh --offline'"
+  );
+  assert.ok(
+    /security\.sh[\s\S]{0,240}network/i.test(readme),
+    "README.md must clarify that ./scripts/security.sh requires network access for advisories while gitleaks works offline"
+  );
+
+  const wasmRow = readme.split(/\r?\n/).find((l) => l.includes("dist/wal_anatomist.wasm"));
+  assert.ok(wasmRow, "README.md missing standalone .wasm artifact row");
+  const m = /\*\*([0-9,]+)\s+B\s+\(([0-9.]+)\s+KiB\)\*\*/.exec(wasmRow);
+  assert.ok(m, `Could not parse standalone .wasm bytes from README row: ${wasmRow}`);
+  const docWasmBytes = Number(m[1].replace(/,/g, ""));
+  assert.ok(docWasmBytes > 0 && docWasmBytes < 1_100_000, `README .wasm bytes (${docWasmBytes}) must be < 1,100,000 B`);
+
+  const metricsPath = path.join(REPO_ROOT, "web", "dist", "bundle-metrics.json");
+  if (fs.existsSync(metricsPath)) {
+    const metrics = JSON.parse(fs.readFileSync(metricsPath, "utf8"));
+    const delta = Math.abs(docWasmBytes - metrics.wasmRawBytes);
+    assert.ok(
+      delta <= 16384,
+      `README .wasm bytes (${docWasmBytes}) differs from bundle-metrics.json (${metrics.wasmRawBytes}) by ${delta} B (> 16 KiB tolerance)`
+    );
+  }
+});
+
 const failed = results.filter((r) => !r.ok);
 console.log(`\nSummary: ${results.length - failed.length}/${results.length} passed, ${failed.length} failed.`);
 if (failed.length > 0) {

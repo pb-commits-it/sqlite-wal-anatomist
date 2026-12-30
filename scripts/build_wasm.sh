@@ -4,30 +4,55 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT}"
 
+OFFLINE="${ANATOMIST_OFFLINE:-0}"
+for arg in "$@"; do
+  case "${arg}" in
+    --offline)
+      OFFLINE="1"
+      ;;
+    *)
+      echo "usage: $0 [--offline]" >&2
+      exit 2
+      ;;
+  esac
+done
+export ANATOMIST_OFFLINE="${OFFLINE}"
+
 export PATH="${ROOT}/.toolchain/bin:${HOME}/.cargo/bin:${PATH}"
 
-"${ROOT}/scripts/install_toolchain.sh" wasm
+if [ "${ANATOMIST_OFFLINE}" = "1" ]; then
+  "${ROOT}/scripts/install_toolchain.sh" --offline wasm
+else
+  "${ROOT}/scripts/install_toolchain.sh" wasm
+fi
 
 CARGO_TC=""
 if command -v rustup >/dev/null 2>&1 && rustup toolchain list | grep -q '^1\.85\.0'; then
   CARGO_TC="+1.85.0"
 fi
 
-export ANATOMIST_WASI_SDK="${ROOT}/.toolchain/wasi-sdk"
+export ANATOMIST_WASI_SDK="${ANATOMIST_WASI_SDK:-${ROOT}/.toolchain/wasi-sdk}"
+BINARYEN_DIR="${ANATOMIST_BINARYEN_DIR:-${ROOT}/.toolchain/binaryen}"
 
-echo "==> Building wal-anatomist-wasm for wasm32-wasip1 (${CARGO_TC:-default})"
+CARGO_OFFLINE_ARGS=()
+if [ "${ANATOMIST_OFFLINE}" = "1" ]; then
+  CARGO_OFFLINE_ARGS=(--offline)
+fi
+
+echo "==> Building wal-anatomist-wasm for wasm32-wasip1 (${CARGO_TC:-default}, offline=${ANATOMIST_OFFLINE})"
 cargo ${CARGO_TC} build \
   -p wal-anatomist-wasm \
   --target wasm32-wasip1 \
   --release \
-  --locked
+  --locked \
+  "${CARGO_OFFLINE_ARGS[@]}"
 
 RAW_WASM="${CARGO_TARGET_DIR:-${ROOT}/target}/wasm32-wasip1/release/wal_anatomist_wasm.wasm"
 mkdir -p "${ROOT}/dist"
 OUT_WASM="${ROOT}/dist/wal_anatomist.wasm"
 
 echo "==> Optimizing WASM with wasm-opt -Oz"
-"${ROOT}/.toolchain/binaryen/bin/wasm-opt" \
+"${BINARYEN_DIR}/bin/wasm-opt" \
   -Oz \
   --strip-debug \
   --strip-producers \
