@@ -1,10 +1,12 @@
+use std::collections::HashMap;
 use std::sync::Mutex;
 use wal_anatomist_wasm::engine::{
-    checkpoint, close_conn, corrupt_byte, exec_sql, frame_checksum_diff, init_engine, inject_fault,
-    memory_used, read_arena, simulate_power_cut, snapshot, truncate_wal, CheckpointMode, FaultKind,
+    checkpoint, checkpoint_on, close_conn, corrupt_byte, exec_sql, frame_checksum_diff,
+    init_engine, inject_fault, memory_used, read_arena, simulate_power_cut, snapshot, truncate_wal,
+    CheckpointMode, FaultKind,
 };
 use wal_anatomist_wasm::shm::READMARK_NOT_USED;
-use wal_anatomist_wasm::wal::FrameStatus;
+use wal_anatomist_wasm::wal::{FrameStatus, WalFileDecoded};
 use wal_anatomist_wasm::ArenaFile;
 
 static ENGINE_LOCK: Mutex<()> = Mutex::new(());
@@ -726,4 +728,267 @@ fn inject_fault_enforces_strict_r7_validation_and_noop_guards() {
         inject_fault(FaultKind::TornSector, 1, 4096 - 512, 0xAA).is_err(),
         "second identical TornSector is a 0-byte no-op and must be rejected"
     );
+}
+
+fn expected_backfill_page_writes(wal: &WalFileDecoded, mx_frame: u32, mx_safe_frame: u32) -> u32 {
+    let mut newest_frame_by_page = HashMap::<u32, u32>::new();
+    for f in wal.frames.iter().filter(|f| f.index <= mx_frame) {
+        newest_frame_by_page.insert(f.page_no, f.index);
+    }
+    newest_frame_by_page
+        .values()
+        .filter(|&&latest_idx| latest_idx <= mx_safe_frame)
+        .count() as u32
+}
+
+#[test]
+fn four_checkpoint_modes_diverge_on_tip_pinned_reader() {
+    let _g = lock_engine();
+
+    let setup_tip_pin = || {
+        init_engine(4096).expect("init");
+        exec_sql(
+            0,
+            "CREATE TABLE ledger (id INTEGER PRIMARY KEY, label TEXT);",
+        )
+        .expect("create");
+        let _ = checkpoint(CheckpointMode::Truncate).expect("ckpt");
+        for r in 1..=4 {
+            exec_sql(
+                0,
+                &format!("BEGIN; INSERT INTO ledger VALUES ({r}, 'tip-{r}'); COMMIT;"),
+            )
+            .expect("insert");
+        }
+        exec_sql(1, "BEGIN; SELECT count(*) FROM ledger;").expect("pin R1 at tip F4");
+    };
+
+    for (mode, expect_busy, expect_contended) in [
+        (CheckpointMode::Passive, false, vec![]),
+        (CheckpointMode::Full, false, vec![]),
+        (CheckpointMode::Restart, true, vec!["READ1"]),
+        (CheckpointMode::Truncate, true, vec!["READ1"]),
+    ] {
+        setup_tip_pin();
+        let pre = snapshot().expect("pre snapshot");
+        let exp_writes = expected_backfill_page_writes(
+            pre.wal.as_ref().expect("wal"),
+            pre.isolation.mx_frame,
+            pre.isolation.mx_safe_frame,
+        );
+        let res = checkpoint_on(5, mode).expect("checkpoint_on slot 5");
+        assert_eq!(res.conn_slot, 5);
+        assert_eq!(res.busy, expect_busy, "mode {mode:?}");
+        assert!(!res.locked);
+        assert!(res.frames_available);
+        assert_eq!(res.log_frames, 4, "mode {mode:?}");
+        assert_eq!(res.checkpointed_frames, 4, "mode {mode:?}");
+        assert_eq!(res.main_pages_written, exp_writes, "mode {mode:?}");
+        assert!(!res.wal_truncated, "mode {mode:?}");
+        let expected_busy: Vec<String> = expect_contended.into_iter().map(String::from).collect();
+        assert_eq!(
+            res.locks_busy, expected_busy,
+            "exact contended lock for {mode:?}"
+        );
+    }
+
+    // F4 check on mid-pin: R1 pinned at F1 behind mxFrame=4 -> pnCkpt=1/4, 0 main.db writes.
+    init_engine(4096).expect("init");
+    exec_sql(
+        0,
+        "CREATE TABLE ledger (id INTEGER PRIMARY KEY, label TEXT);",
+    )
+    .expect("create");
+    let _ = checkpoint(CheckpointMode::Truncate).expect("ckpt");
+    exec_sql(0, "BEGIN; INSERT INTO ledger VALUES (1, 'm1'); COMMIT;").expect("f1");
+    exec_sql(1, "BEGIN; SELECT count(*) FROM ledger;").expect("pin R1 at F1");
+    for r in 2..=4 {
+        exec_sql(
+            0,
+            &format!("BEGIN; INSERT INTO ledger VALUES ({r}, 'm{r}'); COMMIT;"),
+        )
+        .expect("insert");
+    }
+    let pre_mid = snapshot().expect("pre mid-pin");
+    assert_eq!(
+        expected_backfill_page_writes(
+            pre_mid.wal.as_ref().expect("wal"),
+            pre_mid.isolation.mx_frame,
+            pre_mid.isolation.mx_safe_frame,
+        ),
+        0
+    );
+    let mid_full = checkpoint_on(5, CheckpointMode::Full).expect("mid-pin FULL");
+    assert!(mid_full.busy);
+    assert_eq!(mid_full.checkpointed_frames, 1);
+    assert_eq!(mid_full.log_frames, 4);
+    assert_eq!(mid_full.main_pages_written, 0);
+    assert_eq!(mid_full.locks_busy, vec!["READ1".to_string()]);
+}
+
+#[test]
+fn active_writer_downgrades_full_restart_truncate_to_passive_then_busy() {
+    let _g = lock_engine();
+
+    let setup_active_writer = || {
+        init_engine(4096).expect("init");
+        exec_sql(
+            0,
+            "CREATE TABLE ledger (id INTEGER PRIMARY KEY, label TEXT);",
+        )
+        .expect("create");
+        let _ = checkpoint(CheckpointMode::Truncate).expect("ckpt");
+        for r in 1..=3 {
+            exec_sql(
+                0,
+                &format!("BEGIN; INSERT INTO ledger VALUES ({r}, 'aw-{r}'); COMMIT;"),
+            )
+            .expect("insert");
+        }
+        // Conn 0 holds uncommitted WRITE lock while Checkpointer (slot 5) runs checkpoints.
+        exec_sql(
+            0,
+            "BEGIN IMMEDIATE; INSERT INTO ledger VALUES (99, 'uncommitted');",
+        )
+        .expect("hold WRITE lock");
+    };
+
+    setup_active_writer();
+    let passive = checkpoint_on(5, CheckpointMode::Passive).expect("PASSIVE under active writer");
+    assert!(!passive.busy);
+    assert_eq!(passive.rc, 0);
+    assert_eq!(passive.log_frames, 3);
+    assert_eq!(passive.checkpointed_frames, 3);
+    assert_eq!(passive.n_backfill_before, 0);
+    assert_eq!(passive.n_backfill_after, 3);
+    assert!(passive.main_pages_written > 0);
+    assert!(passive.locks_busy.is_empty());
+    assert!(!passive.wal_truncated);
+
+    // B2: FULL, RESTART, and TRUNCATE downgrade to PASSIVE backfill (same pages written),
+    // then return SQLITE_BUSY (5) with locks_busy == ["WRITE"].
+    for mode in [
+        CheckpointMode::Full,
+        CheckpointMode::Restart,
+        CheckpointMode::Truncate,
+    ] {
+        setup_active_writer();
+        let res = checkpoint_on(5, mode).expect("busy mode under active writer");
+        assert!(res.busy, "{mode:?} must return SQLITE_BUSY");
+        assert_eq!(res.rc, 5);
+        assert_eq!(res.locks_busy, vec!["WRITE".to_string()], "{mode:?}");
+        assert_eq!(
+            res.checkpointed_frames, passive.checkpointed_frames,
+            "{mode:?}"
+        );
+        assert_eq!(res.n_backfill_after, passive.n_backfill_after, "{mode:?}");
+        assert_eq!(
+            res.main_pages_written, passive.main_pages_written,
+            "{mode:?}"
+        );
+        assert!(!res.wal_truncated, "{mode:?}");
+    }
+}
+
+#[test]
+fn idle_wal_truncate_vs_restart_wal_length() {
+    let _g = lock_engine();
+
+    let setup_idle = || {
+        init_engine(4096).expect("init");
+        exec_sql(
+            0,
+            "CREATE TABLE ledger (id INTEGER PRIMARY KEY, label TEXT);",
+        )
+        .expect("create");
+        let _ = checkpoint(CheckpointMode::Truncate).expect("ckpt");
+        for r in 1..=4 {
+            exec_sql(
+                0,
+                &format!("BEGIN; INSERT INTO ledger VALUES ({r}, 'idle-{r}'); COMMIT;"),
+            )
+            .expect("insert");
+        }
+    };
+
+    setup_idle();
+    let restart = checkpoint_on(5, CheckpointMode::Restart).expect("idle RESTART");
+    assert!(!restart.busy);
+    assert_eq!(restart.checkpointed_frames, 4);
+    assert_eq!(restart.log_frames, 4);
+    assert!(!restart.wal_truncated);
+    assert_eq!(restart.wal_len_after, 32 + 4 * 4120);
+
+    setup_idle();
+    let trunc = checkpoint_on(5, CheckpointMode::Truncate).expect("idle TRUNCATE");
+    assert!(!trunc.busy);
+    assert_eq!(trunc.checkpointed_frames, 0);
+    assert_eq!(trunc.log_frames, 0);
+    assert!(trunc.wal_truncated);
+    assert_eq!(trunc.wal_len_after, 0);
+}
+
+#[test]
+fn large_300_frame_checkpoint_stats_unaffected_by_event_ring_overflow() {
+    let _g = lock_engine();
+    init_engine(4096).expect("init");
+    exec_sql(
+        0,
+        "CREATE TABLE blobs (id INTEGER PRIMARY KEY, data BLOB NOT NULL);",
+    )
+    .expect("create");
+    let _ = checkpoint(CheckpointMode::Truncate).expect("ckpt");
+
+    // Single transaction inserting 300 ~3 KiB blobs -> > 300 distinct WAL pages, > 600 VFS events (> 512 ring).
+    exec_sql(
+        0,
+        "WITH RECURSIVE c(n) AS (
+           SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 300
+         )
+         INSERT INTO blobs SELECT n, zeroblob(3000) FROM c;",
+    )
+    .expect("insert 300 blobs");
+
+    let pre = snapshot().expect("pre large ckpt snapshot");
+    let pre_wal = pre.wal.as_ref().expect("large WAL");
+    assert!(
+        pre_wal.frames.len() >= 250,
+        "expected >= 250 WAL frames, got {}",
+        pre_wal.frames.len()
+    );
+    let expected_writes =
+        expected_backfill_page_writes(pre_wal, pre.isolation.mx_frame, pre.isolation.mx_safe_frame);
+    assert!(expected_writes >= 250);
+
+    let res = checkpoint_on(5, CheckpointMode::Passive).expect("large PASSIVE checkpoint");
+    assert!(!res.busy);
+    assert_eq!(
+        res.main_pages_written, expected_writes,
+        "R1: exact C AnatomistCkptStats must record all {} writes despite 512-entry event ring overflow",
+        expected_writes
+    );
+}
+
+#[test]
+fn checkpoint_on_connection_with_open_tx_returns_sqlite_locked() {
+    let _g = lock_engine();
+    init_engine(4096).expect("init");
+    exec_sql(
+        0,
+        "CREATE TABLE ledger (id INTEGER PRIMARY KEY, label TEXT);",
+    )
+    .expect("create");
+    let _ = checkpoint(CheckpointMode::Truncate).expect("ckpt");
+    exec_sql(0, "BEGIN; INSERT INTO ledger VALUES (1, 'v1'); COMMIT;").expect("f1");
+    exec_sql(1, "BEGIN; SELECT count(*) FROM ledger;").expect("pin R1");
+
+    // R4: checkpointing on a connection that holds an open transaction returns SQLITE_LOCKED (6) with -1/-1.
+    let res =
+        checkpoint_on(1, CheckpointMode::Passive).expect("checkpoint_on open tx returns struct");
+    assert_eq!(res.rc, 6);
+    assert!(res.locked);
+    assert!(!res.busy);
+    assert!(!res.frames_available);
+    assert_eq!(res.log_frames, -1);
+    assert_eq!(res.checkpointed_frames, -1);
 }

@@ -340,7 +340,76 @@ try {
   assert.ok(faultDiffCheck.saltXorHits > 0, "salt mismatch must highlight non-zero salt XOR bytes");
   assert.equal(faultDiffCheck.saltRecoveredRows, 1, "salt mismatch on Frame 2 must halt recovery after Frame 1 (1 row)");
 
-  console.log(JSON.stringify({ ok: true, syncCheck, hexCheck, btreeCheck, shmCheck, multiReaderCheck, faultDiffCheck }, null, 2));
+  // 6. 4-Mode Checkpoint Comparator across all 4 presets (B2 active-writer, F4 mid-pin, R4 SQLITE_LOCKED "-" suppression) + heroBottom <= 900
+  const ckptComparatorCheck = await evalJson(`(() => {
+    document.getElementById("tab-shm").click();
+    const presetSel = document.getElementById("ckpt-preset-select");
+    const cmpBtn = document.getElementById("btn-compare-all-ckpt");
+    if (!presetSel || !cmpBtn) return { missing: true };
+
+    const runPreset = (id) => {
+      presetSel.value = id;
+      cmpBtn.click();
+      const rows = Array.from(document.querySelectorAll("#ckpt-matrix-body tr")).map((tr) =>
+        Array.from(tr.querySelectorAll("td")).map((td) => td.textContent.trim())
+      );
+      const heroBottom = Math.round(document.getElementById("hero-plate").getBoundingClientRect().bottom);
+      return { rows, heroBottom, lesson: document.getElementById("ckpt-matrix-lesson")?.textContent || "" };
+    };
+
+    const midPin = runPreset("mid-pin");
+    const tipPin = runPreset("tip-pin");
+    const idleClean = runPreset("idle-clean");
+    const activeWriter = runPreset("active-writer");
+
+    // Trigger SQLITE_LOCKED (6) cleanly: active-writer already holds open write tx on slot 0;
+    // pin R5 on slot 5 so both slot 5 & slot 0 hold open tx -> live PASSIVE hits SQLITE_LOCKED and renders "—" (never "-1").
+    const r5Pin = document.querySelector("#reader-sim-grid [data-reader-slot='5'][data-reader-action='pin']");
+    r5Pin.click();
+    document.getElementById("btn-ckpt-passive").click();
+    const lockedDiffText = document.getElementById("ckpt-diff-card").textContent;
+    const lockedPill = document.getElementById("recovery-pill").textContent;
+
+    return { missing: false, midPin, tipPin, idleClean, activeWriter, lockedDiffText, lockedPill };
+  })()`);
+  assert.equal(ckptComparatorCheck.missing, false, "4-mode checkpoint comparator controls must exist");
+  for (const [name, p] of Object.entries({
+    midPin: ckptComparatorCheck.midPin,
+    tipPin: ckptComparatorCheck.tipPin,
+    idleClean: ckptComparatorCheck.idleClean,
+    activeWriter: ckptComparatorCheck.activeWriter,
+  })) {
+    assert.equal(p.rows.length, 4, `${name} must render 4 rows in #ckpt-matrix-body`);
+    assert.ok(p.heroBottom <= 900, `${name} heroBottom=${p.heroBottom} > 900`);
+  }
+  // F4 mid-pin: 1/4 covered, 0 main.db writes
+  assert.equal(ckptComparatorCheck.midPin.rows[0][2], "1 / 4");
+  assert.equal(ckptComparatorCheck.midPin.rows[0][4], "0");
+  // Tip-pin split: PASSIVE & FULL OK, RESTART & TRUNCATE BUSY on READ1
+  assert.match(ckptComparatorCheck.tipPin.rows[0][1], /SQLITE_OK/);
+  assert.match(ckptComparatorCheck.tipPin.rows[1][1], /SQLITE_OK/);
+  assert.match(ckptComparatorCheck.tipPin.rows[2][1], /SQLITE_BUSY/);
+  assert.equal(ckptComparatorCheck.tipPin.rows[2][7], "READ1");
+  assert.match(ckptComparatorCheck.tipPin.rows[3][1], /SQLITE_BUSY/);
+  assert.equal(ckptComparatorCheck.tipPin.rows[3][7], "READ1");
+  // B2 active-writer: FULL/RESTART/TRUNCATE show SQLITE_BUSY on WRITE AND positive Main DB Writes + 0 -> 3 backfill
+  assert.match(ckptComparatorCheck.activeWriter.rows[0][1], /SQLITE_OK/);
+  for (const idx of [1, 2, 3]) {
+    const row = ckptComparatorCheck.activeWriter.rows[idx];
+    assert.match(row[1], /SQLITE_BUSY/, `active-writer row ${idx} must be SQLITE_BUSY`);
+    assert.equal(row[3], "0 -> 3", `active-writer row ${idx} must backfill 0 -> 3`);
+    assert.ok(Number(row[4]) > 0, `active-writer row ${idx} must have positive Main DB Writes, got ${row[4]}`);
+    assert.equal(row[7], "WRITE", `active-writer row ${idx} must contend only WRITE`);
+  }
+  // Idle clean: RESTART keeps WAL non-zero, TRUNCATE shrinks to 0 B
+  assert.match(ckptComparatorCheck.idleClean.rows[2][5], /16,512 B$/);
+  assert.match(ckptComparatorCheck.idleClean.rows[3][5], /-> 0 B$/);
+  // R4 SQLITE_LOCKED: renders "—" and NEVER "-1"
+  assert.match(ckptComparatorCheck.lockedDiffText, /SQLITE_LOCKED/);
+  assert.match(ckptComparatorCheck.lockedDiffText, /—/);
+  assert.ok(!ckptComparatorCheck.lockedDiffText.includes("-1"), `SQLITE_LOCKED diff must never render -1: ${ckptComparatorCheck.lockedDiffText}`);
+
+  console.log(JSON.stringify({ ok: true, syncCheck, hexCheck, btreeCheck, shmCheck, multiReaderCheck, faultDiffCheck, ckptComparatorCheck }, null, 2));
 } finally {
   await close();
   server.close();

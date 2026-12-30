@@ -3,7 +3,7 @@ import { renderBTreeInspector } from "./render_btree";
 import { renderLiveSpecCard } from "./render_drawers";
 import { renderHeroWalStrip } from "./render_hero";
 import { frameIndexForWalOffset, HexLoupeState, renderHexLoupe } from "./render_hex";
-import { CheckpointDiffEntry, renderShmInspector } from "./render_shm";
+import { CheckpointComparisonReport, CheckpointDiffEntry, renderShmInspector } from "./render_shm";
 import { renderSqlAndScrubber } from "./render_sql";
 import { runScenario, ScenarioRunState } from "./scenarios";
 import { ArenaFile, ScenarioId } from "./types";
@@ -87,6 +87,7 @@ async function boot(): Promise<void> {
   let selectedPageNo = 1;
   let scrubIndex = Math.max(0, state.snapshot.vfs_events.length - 1);
   let lastDiff: CheckpointDiffEntry | null = null;
+  let lastComparison: CheckpointComparisonReport | null = null;
 
   const initialUndoStack = (s: ScenarioRunState) =>
     s.stagedFlipOffset !== null && s.stagedFlipOrig !== null
@@ -179,7 +180,7 @@ async function boot(): Promise<void> {
         renderAll();
       },
     });
-    renderShmInspector(snap, lastDiff, state.readerObservedRows);
+    renderShmInspector(snap, lastDiff, state.readerObservedRows, lastComparison);
     scrubIndex = renderSqlAndScrubber(snap, scrubIndex);
     renderLiveSpecCard(snap, engine.meta);
   };
@@ -208,6 +209,7 @@ async function boot(): Promise<void> {
     hex.undoStack = initialUndoStack(state);
     hex.note = "";
     lastDiff = null;
+    lastComparison = null;
     renderAll();
   };
 
@@ -220,6 +222,7 @@ async function boot(): Promise<void> {
     focusWalFrame,
     setScrubIndex: (i) => { scrubIndex = i; },
     setLastDiff: (d) => { lastDiff = d; },
+    setComparison: (c) => { lastComparison = c; },
     resetToScenario,
     renderAll,
     renderScrubOnly: (i) => { scrubIndex = renderSqlAndScrubber(state.snapshot, i); },

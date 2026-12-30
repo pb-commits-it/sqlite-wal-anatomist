@@ -145,7 +145,11 @@ int anatomist_c_close_conn(uint8_t conn_slot) {
   return rc;
 }
 
-int anatomist_c_checkpoint(uint8_t mode, int *out_log, int *out_ckpt) {
+int anatomist_c_checkpoint_on(uint8_t conn_slot, uint8_t mode, int *out_log, int *out_ckpt) {
+  if (conn_slot >= ANATOMIST_MAX_CONNS) {
+    anatomist_set_error("invalid checkpoint connection slot");
+    return SQLITE_RANGE;
+  }
   int sq_mode;
   switch (mode) {
     case 0: sq_mode = SQLITE_CHECKPOINT_PASSIVE; break;
@@ -154,15 +158,29 @@ int anatomist_c_checkpoint(uint8_t mode, int *out_log, int *out_ckpt) {
     case 3: sq_mode = SQLITE_CHECKPOINT_TRUNCATE; break;
     default: anatomist_set_error("invalid checkpoint mode"); return SQLITE_MISUSE;
   }
-  int rc = anatomist_open_conn(0);
+  int rc = anatomist_open_conn(conn_slot);
   if (rc != SQLITE_OK) return rc;
-  g_arena.active_conn_slot = 0;
-  int pn_log = 0, pn_ckpt = 0;
-  rc = sqlite3_wal_checkpoint_v2(g_conns[0], "main", sq_mode, &pn_log, &pn_ckpt);
+  g_arena.active_conn_slot = conn_slot;
+  memset(&g_arena.last_ckpt_stats, 0, sizeof(g_arena.last_ckpt_stats));
+  g_arena.ckpt_active = 1;
+  int pn_log = -1, pn_ckpt = -1;
+  rc = sqlite3_wal_checkpoint_v2(g_conns[conn_slot], "main", sq_mode, &pn_log, &pn_ckpt);
+  g_arena.ckpt_active = 0;
   if (out_log) *out_log = pn_log;
   if (out_ckpt) *out_ckpt = pn_ckpt;
-  if (rc != SQLITE_OK) anatomist_set_error(sqlite3_errmsg(g_conns[0]));
+  g_arena.last_extended_rc = (rc == SQLITE_OK) ? SQLITE_OK : sqlite3_extended_errcode(g_conns[conn_slot]);
+  if (rc != SQLITE_OK) anatomist_set_error(sqlite3_errmsg(g_conns[conn_slot]));
+  else anatomist_set_error(NULL);
   return rc;
+}
+
+int anatomist_c_checkpoint(uint8_t mode, int *out_log, int *out_ckpt) {
+  return anatomist_c_checkpoint_on(0u, mode, out_log, out_ckpt);
+}
+
+void anatomist_c_last_ckpt_stats(AnatomistCkptStats *out) {
+  if (!out) return;
+  *out = g_arena.last_ckpt_stats;
 }
 
 int anatomist_c_corrupt_byte(uint8_t file_kind, uint32_t offset, uint8_t val) {

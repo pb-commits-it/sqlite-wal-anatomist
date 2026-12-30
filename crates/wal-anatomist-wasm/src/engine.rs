@@ -15,9 +15,22 @@ use std::sync::Mutex;
 
 const SQLITE_OK: i32 = 0;
 const SQLITE_BUSY: i32 = 5;
+const SQLITE_LOCKED: i32 = 6;
 const SQLITE_SHM_NLOCK: usize = 8;
 pub const MAX_CONNS: usize = 6;
 const MAX_HANDLES: usize = 32;
+const SHM_LOCK_NAMES: [&str; SQLITE_SHM_NLOCK] = [
+    "WRITE", "CKPT", "RECOVER", "READ0", "READ1", "READ2", "READ3", "READ4",
+];
+
+#[repr(C)]
+#[derive(Default)]
+struct RawCkptStats {
+    main_pages_written: u32,
+    wal_truncated: u8,
+    locks_ok_mask: u8,
+    locks_busy_mask: u8,
+}
 
 #[repr(C)]
 struct RawVfsEvent {
@@ -35,7 +48,13 @@ extern "C" {
     fn anatomist_c_init(page_size: u32) -> i32;
     fn anatomist_c_exec_sql(conn_slot: u8, sql: *const u8, sql_len: usize) -> i32;
     fn anatomist_c_close_conn(conn_slot: u8) -> i32;
-    fn anatomist_c_checkpoint(mode: u8, out_log: *mut i32, out_ckpt: *mut i32) -> i32;
+    fn anatomist_c_checkpoint_on(
+        conn_slot: u8,
+        mode: u8,
+        out_log: *mut i32,
+        out_ckpt: *mut i32,
+    ) -> i32;
+    fn anatomist_c_last_ckpt_stats(out: *mut RawCkptStats);
     fn anatomist_c_corrupt_byte(file_kind: u8, offset: u32, val: u8) -> i32;
     fn anatomist_c_inject_fault(
         fault_kind: u8,
@@ -122,10 +141,21 @@ pub struct QueryResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckpointResult {
     pub mode: CheckpointMode,
+    pub conn_slot: u8,
     pub rc: i32,
     pub busy: bool,
+    pub locked: bool,
+    pub frames_available: bool,
     pub log_frames: i32,
     pub checkpointed_frames: i32,
+    pub wal_len_before: usize,
+    pub wal_len_after: usize,
+    pub n_backfill_before: u32,
+    pub n_backfill_after: u32,
+    pub main_pages_written: u32,
+    pub wal_truncated: bool,
+    pub locks_acquired: Vec<String>,
+    pub locks_busy: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -300,23 +330,74 @@ pub fn close_conn(conn_slot: u8) -> Result<(), String> {
     }
 }
 
-pub fn checkpoint(mode: CheckpointMode) -> Result<CheckpointResult, String> {
-    let mut log_frames = 0i32;
-    let mut ckpt_frames = 0i32;
-    let rc = unsafe { anatomist_c_checkpoint(mode as u8, &mut log_frames, &mut ckpt_frames) };
-    if rc != SQLITE_OK && rc != SQLITE_BUSY {
+fn decode_lock_mask(mask: u8) -> Vec<String> {
+    let mut out = Vec::new();
+    for (idx, &name) in SHM_LOCK_NAMES.iter().enumerate() {
+        if (mask & (1u8 << idx)) != 0 {
+            out.push(name.to_string());
+        }
+    }
+    out
+}
+
+fn live_n_backfill() -> u32 {
+    let mut mx = 0u32;
+    let mut nb = 0u32;
+    let mut rm = [0u32; 5];
+    let mapped = unsafe { anatomist_c_shm_live_marks(&mut mx, &mut nb, rm.as_mut_ptr(), 5) } == 1;
+    if mapped {
+        nb
+    } else {
+        0
+    }
+}
+
+pub fn checkpoint_on(conn_slot: u8, mode: CheckpointMode) -> Result<CheckpointResult, String> {
+    if (conn_slot as usize) >= MAX_CONNS {
+        return Err(format!("invalid connection slot {conn_slot}"));
+    }
+    let wal_len_before = arena_len(ArenaFile::Wal) as usize;
+    let n_backfill_before = live_n_backfill();
+    let mut log_frames = -1i32;
+    let mut ckpt_frames = -1i32;
+    let rc = unsafe {
+        anatomist_c_checkpoint_on(conn_slot, mode as u8, &mut log_frames, &mut ckpt_frames)
+    };
+    if rc != SQLITE_OK && rc != SQLITE_BUSY && rc != SQLITE_LOCKED {
         return Err(format!("checkpoint error ({rc}): {}", c_last_error()));
     }
-    clear_wal_baseline();
+    if rc != SQLITE_LOCKED {
+        clear_wal_baseline();
+    }
+    let wal_len_after = arena_len(ArenaFile::Wal) as usize;
+    let n_backfill_after = live_n_backfill();
+    let mut stats = RawCkptStats::default();
+    unsafe { anatomist_c_last_ckpt_stats(&mut stats) };
+
     let res = CheckpointResult {
         mode,
+        conn_slot,
         rc,
         busy: rc == SQLITE_BUSY,
+        locked: rc == SQLITE_LOCKED,
+        frames_available: log_frames >= 0 && ckpt_frames >= 0,
         log_frames,
         checkpointed_frames: ckpt_frames,
+        wal_len_before,
+        wal_len_after,
+        n_backfill_before,
+        n_backfill_after,
+        main_pages_written: stats.main_pages_written,
+        wal_truncated: stats.wal_truncated != 0,
+        locks_acquired: decode_lock_mask(stats.locks_ok_mask),
+        locks_busy: decode_lock_mask(stats.locks_busy_mask),
     };
     *LAST_CKPT.lock().unwrap_or_else(|e| e.into_inner()) = Some(res.clone());
     Ok(res)
+}
+
+pub fn checkpoint(mode: CheckpointMode) -> Result<CheckpointResult, String> {
+    checkpoint_on(0, mode)
 }
 
 pub fn corrupt_byte(file: ArenaFile, offset: u32, val: u8) -> Result<(), String> {

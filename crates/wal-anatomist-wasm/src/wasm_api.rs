@@ -7,9 +7,9 @@
 #![allow(unsafe_code)]
 
 use crate::engine::{
-    arena_len, arena_read_into, checkpoint, close_conn, corrupt_byte, exec_sql,
+    arena_len, arena_read_into, checkpoint, checkpoint_on, close_conn, corrupt_byte, exec_sql,
     frame_checksum_diff, init_engine, inject_fault, simulate_power_cut, snapshot, truncate_wal,
-    CheckpointMode, FaultKind,
+    CheckpointMode, FaultKind, MAX_CONNS,
 };
 use crate::ArenaFile;
 use std::alloc::{alloc_zeroed, dealloc, Layout};
@@ -20,6 +20,7 @@ const MAX_ALLOC_BYTES: usize = 4 * 1024 * 1024;
 const ERR_INVALID_ARG: i32 = -1;
 const ERR_EXEC: i32 = -2;
 const ERR_BUSY: i32 = 5;
+const ERR_LOCKED: i32 = 6;
 
 thread_local! {
     static SNAPSHOT_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
@@ -113,6 +114,25 @@ pub extern "C" fn anatomist_checkpoint(mode: u8) -> i32 {
     let res = checkpoint(m);
     refresh_snapshot();
     match res {
+        Ok(r) if r.locked => ERR_LOCKED,
+        Ok(r) if r.busy => ERR_BUSY,
+        Ok(_) => 0,
+        Err(_) => ERR_EXEC,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn anatomist_checkpoint_on(conn_slot: u8, mode: u8) -> i32 {
+    if (conn_slot as usize) >= MAX_CONNS {
+        return ERR_INVALID_ARG;
+    }
+    let Some(m) = CheckpointMode::from_u8(mode) else {
+        return ERR_INVALID_ARG;
+    };
+    let res = checkpoint_on(conn_slot, m);
+    refresh_snapshot();
+    match res {
+        Ok(r) if r.locked => ERR_LOCKED,
         Ok(r) if r.busy => ERR_BUSY,
         Ok(_) => 0,
         Err(_) => ERR_EXEC,

@@ -212,6 +212,61 @@ assert.equal(ex.anatomist_simulate_power_cut(0), 0);
 assert.equal(execSql(0, "SELECT id FROM ledger ORDER BY id;"), 0);
 assert.deepEqual(readSnapshot().last_query.rows, [["1"], ["2"]]);
 
+// Test 6: 4-mode checkpoint_on(5, ...) across tip-pin, active-writer (B2), and SQLITE_LOCKED (6) (R4)
+const seedFourRows = () => {
+  assert.equal(ex.anatomist_init(4096), 0);
+  assert.equal(execSql(0, "CREATE TABLE ledger(id INTEGER PRIMARY KEY, label TEXT);"), 0);
+  assert.equal(ex.anatomist_checkpoint_on(5, 3), 0);
+  for (let r = 1; r <= 4; r++) {
+    assert.equal(execSql(0, `BEGIN; INSERT INTO ledger VALUES (${r}, 'c4-${r}'); COMMIT;`), 0);
+  }
+};
+
+// Tip-pin: PASSIVE & FULL OK; RESTART & TRUNCATE SQLITE_BUSY with exact locks_busy=["READ1"]
+for (const [mode, expectedRc, expectedBusy] of [[0, 0, []], [1, 0, []], [2, 5, ["READ1"]], [3, 5, ["READ1"]]]) {
+  seedFourRows();
+  assert.equal(execSql(1, "BEGIN; SELECT count(*) FROM ledger;"), 0);
+  assert.equal(ex.anatomist_checkpoint_on(5, mode), expectedRc);
+  const lc = readSnapshot().last_checkpoint;
+  assert.equal(lc.conn_slot, 5);
+  assert.deepEqual(lc.locks_busy, expectedBusy);
+  assert.equal(lc.checkpointed_frames, 4);
+}
+
+// Active-writer (B2): FULL/RESTART/TRUNCATE downgrade to PASSIVE backfill (3/3, nBackfill 0->3, writes>0) then BUSY on WRITE
+const seedActiveWriter = () => {
+  assert.equal(ex.anatomist_init(4096), 0);
+  assert.equal(execSql(0, "CREATE TABLE ledger(id INTEGER PRIMARY KEY, label TEXT);"), 0);
+  assert.equal(ex.anatomist_checkpoint_on(5, 3), 0);
+  for (let r = 1; r <= 3; r++) {
+    assert.equal(execSql(0, `BEGIN; INSERT INTO ledger VALUES (${r}, 'aw-${r}'); COMMIT;`), 0);
+  }
+  assert.equal(execSql(0, "BEGIN IMMEDIATE; INSERT INTO ledger VALUES (99, 'open-write');"), 0);
+};
+seedActiveWriter();
+assert.equal(ex.anatomist_checkpoint_on(5, 0), 0);
+const awPassive = readSnapshot().last_checkpoint;
+assert.equal(awPassive.n_backfill_after, 3);
+assert.ok(awPassive.main_pages_written > 0);
+for (const mode of [1, 2, 3]) {
+  seedActiveWriter();
+  assert.equal(ex.anatomist_checkpoint_on(5, mode), 5);
+  const lc = readSnapshot().last_checkpoint;
+  assert.equal(lc.busy, true);
+  assert.deepEqual(lc.locks_busy, ["WRITE"]);
+  assert.equal(lc.n_backfill_after, awPassive.n_backfill_after);
+  assert.equal(lc.main_pages_written, awPassive.main_pages_written);
+}
+
+// SQLITE_LOCKED (6) on slot with open tx
+assert.equal(execSql(5, "BEGIN; SELECT count(*) FROM ledger;"), 0);
+assert.equal(ex.anatomist_checkpoint_on(5, 0), 6, "checkpoint_on open tx must return SQLITE_LOCKED (6)");
+const lockedCkpt = readSnapshot().last_checkpoint;
+assert.equal(lockedCkpt.locked, true);
+assert.equal(lockedCkpt.frames_available, false);
+assert.equal(lockedCkpt.log_frames, -1);
+assert.equal(lockedCkpt.checkpointed_frames, -1);
+
 console.log(JSON.stringify({
   ok: true,
   wasmBytes: wasmBytes.length,
@@ -220,5 +275,6 @@ console.log(JSON.stringify({
   busyBlockedTruncate: true,
   multiReaderSlotSharingVerified: true,
   faultDiffVerified: true,
+  fourModeCheckpointVerified: true,
   walLenAfterRelease: ex.anatomist_arena_len(1),
 }, null, 2));

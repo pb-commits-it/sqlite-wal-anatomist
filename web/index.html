@@ -138,12 +138,48 @@
           <div class="tool-bar">
             <div class="tool-group">
               <button id="btn-pin-reader" class="btn btn-sm" type="button">Pin R1 Reader</button>
-              <button id="btn-ckpt-passive" class="btn btn-sm" type="button">Run PASSIVE Checkpoint</button>
-              <button id="btn-ckpt-truncate" class="btn btn-primary btn-sm" type="button">Run TRUNCATE Checkpoint</button>
+              <button id="btn-ckpt-passive" class="btn btn-sm" type="button">PASSIVE</button>
+              <button id="btn-ckpt-full" class="btn btn-sm" type="button">FULL</button>
+              <button id="btn-ckpt-restart" class="btn btn-sm" type="button">RESTART</button>
+              <button id="btn-ckpt-truncate" class="btn btn-primary btn-sm" type="button">TRUNCATE</button>
               <button id="btn-release-reader" class="btn btn-sm" type="button">Release R1 (COMMIT)</button>
             </div>
             <div class="tool-group">
               <button id="btn-writer-append" class="btn btn-sm" type="button">+ Commit Next Row (Conn A)</button>
+            </div>
+          </div>
+          <div id="ckpt-comparator-card" class="panel-card ckpt-comp-card">
+            <div class="panel-head">
+              <h2>4-Mode Checkpoint Comparator (PASSIVE / FULL / RESTART / TRUNCATE)</h2>
+              <div class="tool-group">
+                <label class="sr-only" for="ckpt-preset-select">Checkpoint comparison preset</label>
+                <select id="ckpt-preset-select" class="select-ctrl" aria-label="Checkpoint comparison preset">
+                  <option value="mid-pin">Preset 1: Mid-WAL Reader Pin (R1 @ F1)</option>
+                  <option value="tip-pin" selected>Preset 2: Tip-Pinned Reader (R1 @ F4)</option>
+                  <option value="active-writer">Preset 3: Active Uncommitted Writer (WRITE lock)</option>
+                  <option value="idle-clean">Preset 4: Idle Clean WAL (0 readers)</option>
+                </select>
+                <button id="btn-compare-all-ckpt" class="btn btn-primary btn-sm" type="button">Compare All 4 Modes</button>
+              </div>
+            </div>
+            <div id="ckpt-matrix-lesson" class="step-detail mono">Choose a workload preset and click Compare All 4 Modes to run PASSIVE, FULL, RESTART, and TRUNCATE side by side on identical starting states.</div>
+            <div class="table-scroll" role="region" tabindex="0" aria-label="Four-mode checkpoint comparison matrix">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Mode</th>
+                    <th>Result (rc)</th>
+                    <th>Ckpt / Log</th>
+                    <th>nBackfill &Delta;</th>
+                    <th>Main DB Writes</th>
+                    <th>-wal Size &Delta;</th>
+                    <th>SHM Locks OK</th>
+                    <th>Contended Lock(s)</th>
+                    <th>SQLite Behavior</th>
+                  </tr>
+                </thead>
+                <tbody id="ckpt-matrix-body"></tbody>
+              </table>
             </div>
           </div>
           <div class="panel-card reader-sim-card">
@@ -155,7 +191,7 @@
           </div>
           <div class="drawer-grid">
             <div class="panel-card">
-              <div class="panel-head"><h2>PASSIVE vs TRUNCATE Live Diff</h2><span class="mono small-muted">aReadMark[0..4] contention</span></div>
+              <div class="panel-head"><h2>Live Checkpoint Diff</h2><span class="mono small-muted">nBackfill coverage &amp; SHM locks</span></div>
               <div id="ckpt-diff-card"></div>
               <h3 class="sub-head">Dual walIndexHdr (136 B)</h3>
               <div id="shm-hdr-card"></div>

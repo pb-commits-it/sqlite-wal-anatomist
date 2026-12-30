@@ -8,6 +8,7 @@ interface WasmExports {
   anatomist_exec_sql(connSlot: number, ptr: number, len: number): number;
   anatomist_close_conn(connSlot: number): number;
   anatomist_checkpoint(mode: number): number;
+  anatomist_checkpoint_on(connSlot: number, mode: number): number;
   anatomist_corrupt_byte(file: number, offset: number, val: number): number;
   anatomist_inject_fault(faultKind: number, frameIndex: number, param1: number, param2: number): number;
   anatomist_frame_diff_json(frameIndex: number): number;
@@ -160,6 +161,10 @@ export class WalEngine {
 
   checkpoint(mode: CheckpointMode): number {
     return this.ex.anatomist_checkpoint(mode);
+  }
+
+  checkpointOn(connSlot: number, mode: CheckpointMode): number {
+    return this.ex.anatomist_checkpoint_on(connSlot, mode);
   }
 
   corruptByte(file: ArenaFile, offset: number, val: number): number {

@@ -255,11 +255,24 @@ export interface QueryResult {
 
 export interface CheckpointResult {
   mode: string;
+  conn_slot: number;
   rc: number;
   busy: boolean;
+  locked: boolean;
+  frames_available: boolean;
   log_frames: number;
   checkpointed_frames: number;
+  wal_len_before: number;
+  wal_len_after: number;
+  n_backfill_before: number;
+  n_backfill_after: number;
+  main_pages_written: number;
+  wal_truncated: boolean;
+  locks_acquired: string[];
+  locks_busy: string[];
 }
+
+export type CkptPresetId = "mid-pin" | "tip-pin" | "active-writer" | "idle-clean";
 
 export interface EngineSnapshot {
   main_db_len: number;

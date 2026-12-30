@@ -51,6 +51,9 @@ static int vfs_write(sqlite3_file *pFile, const void *zBuf, int iAmt, sqlite3_in
   }
   AnatomistBuf *b = file_buf(f);
   int rc = anatomist_buf_write(b, (uint64_t)iOfst, zBuf, (size_t)iAmt);
+  if (g_arena.ckpt_active && f->file_kind == ANATOMIST_FILE_MAIN && rc == SQLITE_OK) {
+    g_arena.last_ckpt_stats.main_pages_written++;
+  }
   anatomist_log_event(f->file_kind, "xWrite", (uint32_t)iOfst, (uint32_t)iAmt, 0, rc);
   return rc;
 }
@@ -65,6 +68,9 @@ static int vfs_truncate(sqlite3_file *pFile, sqlite3_int64 size) {
   int rc = anatomist_buf_truncate(b, (uint64_t)size);
   if (rc == SQLITE_OK && size == 0 && b) {
     b->sync_len = 0;
+  }
+  if (g_arena.ckpt_active && f->file_kind == ANATOMIST_FILE_WAL && size == 0 && rc == SQLITE_OK) {
+    g_arena.last_ckpt_stats.wal_truncated = 1u;
   }
   anatomist_log_event(f->file_kind, "xTruncate", 0, (uint32_t)size, 0, rc);
   return rc;
@@ -205,12 +211,13 @@ static int vfs_shm_lock(sqlite3_file *pFile, int offset, int n, int flags) {
   }
   uint32_t mask = (1u << (unsigned)f->handle_id);
   int rc = SQLITE_OK;
+  uint8_t conflict_mask = 0u;
 
   if (is_lock && is_shared) {
     for (int i = offset; i < offset + n; i++) {
       if (g_arena.excl_holder[i] != -1 && g_arena.excl_holder[i] != f->handle_id) {
         rc = SQLITE_BUSY;
-        break;
+        conflict_mask |= (uint8_t)(1u << (unsigned)i);
       }
     }
     if (rc == SQLITE_OK) {
@@ -221,7 +228,7 @@ static int vfs_shm_lock(sqlite3_file *pFile, int offset, int n, int flags) {
       if ((g_arena.excl_holder[i] != -1 && g_arena.excl_holder[i] != f->handle_id) ||
           ((g_arena.shared_holders[i] & ~mask) != 0u)) {
         rc = SQLITE_BUSY;
-        break;
+        conflict_mask |= (uint8_t)(1u << (unsigned)i);
       }
     }
     if (rc == SQLITE_OK) {
@@ -232,6 +239,17 @@ static int vfs_shm_lock(sqlite3_file *pFile, int offset, int n, int flags) {
   } else {
     for (int i = offset; i < offset + n; i++) {
       if (g_arena.excl_holder[i] == f->handle_id) g_arena.excl_holder[i] = -1;
+    }
+  }
+
+  /* Record exact checkpoint lock acquisitions & individual contended slots (R1). */
+  if (g_arena.ckpt_active && is_lock) {
+    if (rc == SQLITE_OK) {
+      for (int i = offset; i < offset + n; i++) {
+        g_arena.last_ckpt_stats.locks_ok_mask |= (uint8_t)(1u << (unsigned)i);
+      }
+    } else if (rc == SQLITE_BUSY) {
+      g_arena.last_ckpt_stats.locks_busy_mask |= conflict_mask;
     }
   }
 
@@ -265,7 +283,8 @@ static int vfs_shm_lock(sqlite3_file *pFile, int offset, int n, int flags) {
     anatomist_clear_conn_snapshot_if_unpinned(f->conn_slot);
   }
 
-  anatomist_log_event(ANATOMIST_FILE_SHM, "xShmLock", (uint32_t)offset, (uint32_t)n, (uint32_t)flags, rc);
+  uint32_t ev_detail = ((uint32_t)(flags & 0xffffu)) | ((uint32_t)conflict_mask << 16);
+  anatomist_log_event(ANATOMIST_FILE_SHM, "xShmLock", (uint32_t)offset, (uint32_t)n, ev_detail, rc);
   return rc;
 }
 

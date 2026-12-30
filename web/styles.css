@@ -159,7 +159,7 @@ button.wal-cell:hover { border-color: var(--ink); }
 .data-table th, .data-table td { text-align: left; padding: 7px 9px; border-bottom: 1px solid var(--rule-soft); vertical-align: middle; }
 .data-table th { background: var(--paper-lo); color: var(--ink-2); font-family: var(--mono); font-size: 11px; }
 .lock-held { color: var(--verm-ink); font-weight: 600; background: var(--verm-soft); }
-.reader-sim-card { margin-bottom: 16px; }
+.reader-sim-card, .ckpt-comp-card { margin-bottom: 16px; }
 .reader-sim-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 10px; }
 .reader-card { border: 1px solid var(--rule); background: var(--paper); padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 .reader-card.pinned { border-color: var(--cy-ink); background: var(--cy-soft); }

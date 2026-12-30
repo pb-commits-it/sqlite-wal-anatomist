@@ -1,4 +1,4 @@
-import { EngineSnapshot } from "./types";
+import { CheckpointResult, CkptPresetId, EngineSnapshot } from "./types";
 
 const LOCK_NAMES = ["WRITE", "CKPT", "RECOVER", "READ0", "READ1", "READ2", "READ3", "READ4"];
 
@@ -8,15 +8,36 @@ function connOwnerLabel(slot: number): string {
 
 export interface CheckpointDiffEntry {
   modeLabel: string;
+  connSlot: number;
+  slotNote: string;
   rc: number;
   busy: boolean;
+  locked: boolean;
+  framesAvailable: boolean;
   walBefore: number;
   walAfter: number;
   nBackfillBefore: number;
   nBackfillAfter: number;
   logFrames: number;
   ckptFrames: number;
+  mainPagesWritten: number;
+  walTruncated: boolean;
+  locksAcquired: string[];
+  locksBusy: string[];
   pinnedMarks: string;
+}
+
+export interface CheckpointMatrixRow {
+  modeLabel: string;
+  result: CheckpointResult;
+  behavior: string;
+}
+
+export interface CheckpointComparisonReport {
+  preset: CkptPresetId;
+  presetTitle: string;
+  lesson: string;
+  rows: CheckpointMatrixRow[];
 }
 
 function addRow(parent: HTMLElement, key: string, val: string, alert = false): void {
@@ -30,6 +51,11 @@ function addRow(parent: HTMLElement, key: string, val: string, alert = false): v
   v.textContent = val;
   row.append(k, v);
   parent.append(row);
+}
+
+function formatFrameRatio(available: boolean, ckptFrames: number, logFrames: number): string {
+  if (!available || ckptFrames < 0 || logFrames < 0) return "—";
+  return `${ckptFrames} / ${logFrames}`;
 }
 
 function lockVerdict(snap: EngineSnapshot, lockIdx: number): { text: string; alert: boolean } {
@@ -65,13 +91,16 @@ function lockVerdict(snap: EngineSnapshot, lockIdx: number): { text: string; ale
 export function renderShmInspector(
   snap: EngineSnapshot,
   lastDiff: CheckpointDiffEntry | null,
-  readerObservedRows: Record<number, number> = {}
+  readerObservedRows: Record<number, number> = {},
+  comparison: CheckpointComparisonReport | null = null
 ): void {
   const diffCard = document.getElementById("ckpt-diff-card");
   const hdrCard = document.getElementById("shm-hdr-card");
   const lockBody = document.getElementById("shm-locks-body");
   const isoSummaryEl = document.getElementById("isolation-summary");
   const readerGrid = document.getElementById("reader-sim-grid");
+  const matrixBody = document.getElementById("ckpt-matrix-body");
+  const matrixLesson = document.getElementById("ckpt-matrix-lesson");
   if (!diffCard || !hdrCard || !lockBody) return;
 
   const iso = snap.isolation;
@@ -107,7 +136,6 @@ export function renderShmInspector(
       if (!r.in_tx) {
         badge.textContent = r.is_open ? "idle (open)" : "idle";
       } else if (r.read_mark_slot === 0) {
-        // F3: READ0 reads main.db directly; do not show a stale old-WAL frame label.
         const r0Slot = iso.read_mark_slots[0];
         badge.textContent = r0Slot?.blocks_truncate_indirect
           ? "pinned: main.db via READ0 (indirect block)"
@@ -161,21 +189,87 @@ export function renderShmInspector(
     addRow(
       diffCard,
       "Checkpoint Diff",
-      "Run PASSIVE or TRUNCATE checkpoint while readers hold aReadMark[0..4] to compare backfill vs SQLITE_BUSY."
+      "Run PASSIVE, FULL, RESTART, or TRUNCATE (or Compare All 4 Modes below) to inspect nBackfill coverage, main.db writes, and SHM lock contention."
     );
   } else {
-    const rcLabel = lastDiff.busy ? "SQLITE_BUSY (5 · blocked by reader pin)" : `SQLITE_OK (${lastDiff.rc})`;
-    addRow(diffCard, "Checkpoint Mode", lastDiff.modeLabel);
-    addRow(diffCard, "SQLite Result", rcLabel, lastDiff.busy);
-    addRow(diffCard, "Checkpointed / Log Frames", `${lastDiff.ckptFrames} / ${lastDiff.logFrames}`);
+    const rcLabel = lastDiff.locked
+      ? `SQLITE_LOCKED (6 · slot ${lastDiff.connSlot} has open tx)`
+      : lastDiff.busy
+        ? `SQLITE_BUSY (5 · contended: ${lastDiff.locksBusy.length > 0 ? lastDiff.locksBusy.join(", ") : "lock"})`
+        : `SQLITE_OK (${lastDiff.rc})`;
+    addRow(diffCard, "Checkpoint Mode", `${lastDiff.modeLabel} · ${lastDiff.slotNote}`);
+    addRow(diffCard, "SQLite Result", rcLabel, lastDiff.busy || lastDiff.locked);
+    addRow(
+      diffCard,
+      "nBackfill Covered / Log",
+      formatFrameRatio(lastDiff.framesAvailable, lastDiff.ckptFrames, lastDiff.logFrames)
+    );
     addRow(diffCard, "nBackfill (before -> after)", `${lastDiff.nBackfillBefore} -> ${lastDiff.nBackfillAfter}`);
+    addRow(diffCard, "Main DB Pages Written", String(lastDiff.mainPagesWritten));
     addRow(
       diffCard,
       "-wal size (before -> after)",
       `${lastDiff.walBefore.toLocaleString()} B -> ${lastDiff.walAfter.toLocaleString()} B`,
       lastDiff.walAfter > 0 && lastDiff.modeLabel === "TRUNCATE"
     );
+    addRow(
+      diffCard,
+      "Contended Lock(s)",
+      lastDiff.locksBusy.length > 0 ? lastDiff.locksBusy.join(", ") : "none",
+      lastDiff.locksBusy.length > 0
+    );
     addRow(diffCard, "Active aReadMark[0..4]", lastDiff.pinnedMarks);
+  }
+
+  if (matrixLesson) {
+    matrixLesson.textContent = comparison
+      ? `${comparison.presetTitle}: ${comparison.lesson}`
+      : "Choose a workload preset and click Compare All 4 Modes to run PASSIVE, FULL, RESTART, and TRUNCATE side by side on identical starting states.";
+  }
+  if (matrixBody) {
+    matrixBody.replaceChildren();
+    if (!comparison || comparison.rows.length === 0) {
+      const tr = document.createElement("tr");
+      const td = document.createElement("td");
+      td.colSpan = 9;
+      td.className = "mono small-muted";
+      td.textContent = "No 4-mode comparison run yet. Click \"Compare All 4 Modes\" above.";
+      tr.append(td);
+      matrixBody.append(tr);
+    } else {
+      for (const row of comparison.rows) {
+        const r = row.result;
+        const tr = document.createElement("tr");
+        const rcText = r.locked
+          ? "SQLITE_LOCKED (6)"
+          : r.busy
+            ? "SQLITE_BUSY (5)"
+            : `SQLITE_OK (${r.rc})`;
+        const ratio = formatFrameRatio(r.frames_available, r.checkpointed_frames, r.log_frames);
+        const nbDelta = `${r.n_backfill_before} -> ${r.n_backfill_after}`;
+        const walDelta = `${r.wal_len_before.toLocaleString()} -> ${r.wal_len_after.toLocaleString()} B`;
+        const okLocks = r.locks_acquired.length > 0 ? r.locks_acquired.join(", ") : "—";
+        const busyLocks = r.locks_busy.length > 0 ? r.locks_busy.join(", ") : "—";
+        const cells: [string, boolean][] = [
+          [row.modeLabel, false],
+          [rcText, r.busy || r.locked],
+          [ratio, false],
+          [nbDelta, false],
+          [String(r.main_pages_written), false],
+          [walDelta, false],
+          [okLocks, false],
+          [busyLocks, r.locks_busy.length > 0],
+          [row.behavior, false],
+        ];
+        for (const [txt, alert] of cells) {
+          const td = document.createElement("td");
+          td.className = "mono" + (alert ? " lock-held" : "");
+          td.textContent = txt;
+          tr.append(td);
+        }
+        matrixBody.append(tr);
+      }
+    }
   }
 
   hdrCard.replaceChildren();

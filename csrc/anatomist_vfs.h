@@ -53,6 +53,13 @@ typedef struct AnatomistVfsEvent {
   char     op[20];
 } AnatomistVfsEvent;
 
+typedef struct AnatomistCkptStats {
+  uint32_t main_pages_written;
+  uint8_t  wal_truncated;
+  uint8_t  locks_ok_mask;
+  uint8_t  locks_busy_mask;
+} AnatomistCkptStats;
+
 typedef struct AnatomistArena {
   uint32_t page_size;
   int      in_power_cut;
@@ -86,6 +93,9 @@ typedef struct AnatomistArena {
   uint32_t conn_snapshot_salt1[ANATOMIST_MAX_CONNS];
   uint32_t conn_snapshot_salt2[ANATOMIST_MAX_CONNS];
   int32_t  last_extended_rc;
+
+  int                ckpt_active;
+  AnatomistCkptStats last_ckpt_stats;
 
   AnatomistVfsEvent events[ANATOMIST_MAX_EVENTS];
   uint32_t          event_total;
@@ -138,6 +148,8 @@ int      anatomist_c_init(uint32_t page_size);
 int      anatomist_c_exec_sql(uint8_t conn_slot, const char *sql, size_t sql_len);
 int      anatomist_c_close_conn(uint8_t conn_slot);
 int      anatomist_c_checkpoint(uint8_t mode, int *out_log, int *out_ckpt);
+int      anatomist_c_checkpoint_on(uint8_t conn_slot, uint8_t mode, int *out_log, int *out_ckpt);
+void     anatomist_c_last_ckpt_stats(AnatomistCkptStats *out);
 int      anatomist_c_corrupt_byte(uint8_t file_kind, uint32_t offset, uint8_t val);
 int      anatomist_c_inject_fault(uint8_t fault_kind, uint32_t frame_index_1based,
                                   uint32_t param1, uint32_t param2);
