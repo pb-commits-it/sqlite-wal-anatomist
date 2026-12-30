@@ -2,6 +2,10 @@ import { EngineSnapshot } from "./types";
 
 const LOCK_NAMES = ["WRITE", "CKPT", "RECOVER", "READ0", "READ1", "READ2", "READ3", "READ4"];
 
+function connOwnerLabel(slot: number): string {
+  return slot === 0 ? "Conn A" : `R${slot}`;
+}
+
 export interface CheckpointDiffEntry {
   modeLabel: string;
   rc: number;
@@ -80,15 +84,17 @@ export function renderShmInspector(
     const tr = document.createElement("tr");
     const sharedMask = snap.shm_locks.shared_holders[i] ?? 0;
     const excl = snap.shm_locks.excl_holder[i] ?? -1;
+    const sharedConns = snap.shm_locks.shared_conn_slots?.[i] ?? [];
+    const exclConn = snap.shm_locks.excl_conn_slot?.[i] ?? null;
     const readMark = i >= 3 && shm ? shm.ckpt_info.read_marks[i - 3] : null;
     const markStr =
       readMark === null ? "—" : readMark === 0xffffffff ? "UNUSED" : `frame ${readMark}`;
 
     const stateStr =
       excl >= 0
-        ? `EXCLUSIVE (h${excl})`
+        ? `EXCLUSIVE (${exclConn !== null ? connOwnerLabel(exclConn) : `h${excl}`})`
         : sharedMask !== 0
-          ? `SHARED (mask 0x${sharedMask.toString(16)})`
+          ? `SHARED (${sharedConns.length > 0 ? sharedConns.map(connOwnerLabel).join(", ") : `mask 0x${sharedMask.toString(16)}`})`
           : "unlocked";
 
     for (const text of [LOCK_NAMES[i], stateStr, markStr]) {

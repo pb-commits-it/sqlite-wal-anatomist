@@ -5,6 +5,7 @@
 typedef struct AnatomistFile {
   sqlite3_file base;
   uint8_t      file_kind;
+  uint8_t      conn_slot;
   int          handle_id;
   int          temp_slot;
   int          shm_mapped;
@@ -191,7 +192,8 @@ static int vfs_shm_map(sqlite3_file *pFile, int iPg, int pgsz, int bExtend, void
 static int vfs_shm_lock(sqlite3_file *pFile, int offset, int n, int flags) {
   AnatomistFile *f = (AnatomistFile *)pFile;
   if (offset < 0 || n <= 0 || offset > SQLITE_SHM_NLOCK ||
-      n > SQLITE_SHM_NLOCK - offset || f->handle_id < 0) {
+      n > SQLITE_SHM_NLOCK - offset ||
+      f->handle_id < 0 || f->handle_id >= ANATOMIST_MAX_HANDLES) {
     return SQLITE_MISUSE;
   }
   int is_lock   = (flags & SQLITE_SHM_LOCK) != 0;
@@ -201,7 +203,7 @@ static int vfs_shm_lock(sqlite3_file *pFile, int offset, int n, int flags) {
   if ((is_lock == is_unlock) || (is_shared == is_excl)) {
     return SQLITE_MISUSE;
   }
-  uint16_t mask = (uint16_t)(1u << f->handle_id);
+  uint32_t mask = (1u << (unsigned)f->handle_id);
   int rc = SQLITE_OK;
 
   if (is_lock && is_shared) {
@@ -217,7 +219,7 @@ static int vfs_shm_lock(sqlite3_file *pFile, int offset, int n, int flags) {
   } else if (is_lock && is_excl) {
     for (int i = offset; i < offset + n; i++) {
       if ((g_arena.excl_holder[i] != -1 && g_arena.excl_holder[i] != f->handle_id) ||
-          ((g_arena.shared_holders[i] & (uint16_t)~mask) != 0)) {
+          ((g_arena.shared_holders[i] & ~mask) != 0u)) {
         rc = SQLITE_BUSY;
         break;
       }
@@ -226,12 +228,43 @@ static int vfs_shm_lock(sqlite3_file *pFile, int offset, int n, int flags) {
       for (int i = offset; i < offset + n; i++) g_arena.excl_holder[i] = (int8_t)f->handle_id;
     }
   } else if (is_unlock && is_shared) {
-    for (int i = offset; i < offset + n; i++) g_arena.shared_holders[i] &= (uint16_t)~mask;
+    for (int i = offset; i < offset + n; i++) g_arena.shared_holders[i] &= ~mask;
   } else {
     for (int i = offset; i < offset + n; i++) {
       if (g_arena.excl_holder[i] == f->handle_id) g_arena.excl_holder[i] = -1;
     }
   }
+
+  /* Count normal SQLite xShmLock BUSY lock probes (e.g. walTryBeginRead probing READ1..READ4). */
+  if (rc == SQLITE_BUSY && f->conn_slot < ANATOMIST_MAX_CONNS) {
+    g_arena.conn_shm_busy_probes[f->conn_slot]++;
+  }
+
+  /* Capture reader snapshot horizon when SQLite grants a shared READ0..READ4 lock. */
+  if (is_lock && is_shared && rc == SQLITE_OK && f->conn_slot < ANATOMIST_MAX_CONNS &&
+      g_arena.shm_regions[0] != NULL && g_arena.shm_len >= 136u) {
+    const uint8_t *shm0 = g_arena.shm_regions[0];
+    uint32_t salt1 = anatomist_read_u32_be(shm0 + 32);
+    uint32_t salt2 = anatomist_read_u32_be(shm0 + 36);
+    for (int i = offset; i < offset + n; i++) {
+      if (i == 3) {
+        g_arena.conn_has_snapshot[f->conn_slot] = 1;
+        g_arena.conn_snapshot_is_read0[f->conn_slot] = 1;
+        g_arena.conn_snapshot_frame[f->conn_slot] = anatomist_read_u32_le(shm0 + 96);
+        g_arena.conn_snapshot_salt1[f->conn_slot] = salt1;
+        g_arena.conn_snapshot_salt2[f->conn_slot] = salt2;
+      } else if (i >= 4 && i <= 7) {
+        g_arena.conn_has_snapshot[f->conn_slot] = 1;
+        g_arena.conn_snapshot_is_read0[f->conn_slot] = 0;
+        g_arena.conn_snapshot_frame[f->conn_slot] = anatomist_read_u32_le(shm0 + 16);
+        g_arena.conn_snapshot_salt1[f->conn_slot] = salt1;
+        g_arena.conn_snapshot_salt2[f->conn_slot] = salt2;
+      }
+    }
+  } else if (is_unlock && is_shared && f->conn_slot < ANATOMIST_MAX_CONNS) {
+    anatomist_clear_conn_snapshot_if_unpinned(f->conn_slot);
+  }
+
   anatomist_log_event(ANATOMIST_FILE_SHM, "xShmLock", (uint32_t)offset, (uint32_t)n, (uint32_t)flags, rc);
   return rc;
 }
@@ -240,12 +273,15 @@ static void vfs_shm_barrier(sqlite3_file *pFile) { (void)pFile; }
 
 static int vfs_shm_unmap(sqlite3_file *pFile, int deleteFlag) {
   AnatomistFile *f = (AnatomistFile *)pFile;
-  if (f->handle_id >= 0) {
-    uint16_t mask = (uint16_t)(1u << f->handle_id);
+  if (f->handle_id >= 0 && f->handle_id < ANATOMIST_MAX_HANDLES) {
+    uint32_t mask = (1u << (unsigned)f->handle_id);
     for (int i = 0; i < SQLITE_SHM_NLOCK; i++) {
-      g_arena.shared_holders[i] &= (uint16_t)~mask;
+      g_arena.shared_holders[i] &= ~mask;
       if (g_arena.excl_holder[i] == f->handle_id) g_arena.excl_holder[i] = -1;
     }
+  }
+  if (f->conn_slot < ANATOMIST_MAX_CONNS) {
+    anatomist_clear_conn_snapshot_if_unpinned(f->conn_slot);
   }
   if (f->shm_mapped) {
     f->shm_mapped = 0;
@@ -270,8 +306,10 @@ static int vfs_open(sqlite3_vfs *pVfs, const char *zName, sqlite3_file *pFile, i
   AnatomistFile *f = (AnatomistFile *)pFile;
   memset(f, 0, sizeof(*f));
   f->handle_id = anatomist_alloc_handle();
+  f->conn_slot = g_arena.active_conn_slot;
   f->temp_slot = -1;
-  if (f->handle_id < 0) return SQLITE_CANTOPEN;
+  if (f->handle_id < 0 || f->handle_id >= ANATOMIST_MAX_HANDLES) return SQLITE_CANTOPEN;
+  g_arena.handle_conn_slot[f->handle_id] = (int8_t)f->conn_slot;
 
   if (!zName || (flags & (SQLITE_OPEN_TEMP_DB | SQLITE_OPEN_TRANSIENT_DB |
                           SQLITE_OPEN_TEMP_JOURNAL | SQLITE_OPEN_SUBJOURNAL |

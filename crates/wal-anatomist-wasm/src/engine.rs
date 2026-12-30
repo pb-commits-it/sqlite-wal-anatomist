@@ -3,7 +3,7 @@
 #![allow(unsafe_code)]
 
 use crate::btree::{decode_btree_page_in_image, decode_db_header, BTreePageDecoded, DbHeader};
-use crate::shm::{decode_shm, ShmDecoded};
+use crate::shm::{decode_shm, ShmDecoded, READMARK_NOT_USED};
 use crate::wal::{decode_wal, WalFileDecoded};
 use crate::ArenaFile;
 use serde::{Deserialize, Serialize};
@@ -13,6 +13,8 @@ use std::sync::Mutex;
 const SQLITE_OK: i32 = 0;
 const SQLITE_BUSY: i32 = 5;
 const SQLITE_SHM_NLOCK: usize = 8;
+pub const MAX_CONNS: usize = 6;
+const MAX_HANDLES: usize = 32;
 
 #[repr(C)]
 struct RawVfsEvent {
@@ -29,6 +31,7 @@ struct RawVfsEvent {
 extern "C" {
     fn anatomist_c_init(page_size: u32) -> i32;
     fn anatomist_c_exec_sql(conn_slot: u8, sql: *const u8, sql_len: usize) -> i32;
+    fn anatomist_c_close_conn(conn_slot: u8) -> i32;
     fn anatomist_c_checkpoint(mode: u8, out_log: *mut i32, out_ckpt: *mut i32) -> i32;
     fn anatomist_c_corrupt_byte(file_kind: u8, offset: u32, val: u8) -> i32;
     fn anatomist_c_truncate_wal(new_len: u32) -> i32;
@@ -37,10 +40,21 @@ extern "C" {
     fn anatomist_c_arena_read(file_kind: u8, offset: u32, dst: *mut u8, len: u32) -> i32;
     fn anatomist_c_event_count() -> u32;
     fn anatomist_c_event_at(idx: u32) -> *const RawVfsEvent;
-    fn anatomist_c_shm_locks(out_shared: *mut u16, out_excl: *mut i8);
+    fn anatomist_c_shm_locks(out_shared: *mut u32, out_excl: *mut i8, cap: u32) -> i32;
+    fn anatomist_c_handle_owners(out_owners: *mut i8, cap: u32) -> i32;
+    fn anatomist_c_shm_live_marks(
+        out_mx_frame: *mut u32,
+        out_n_backfill: *mut u32,
+        out_read_marks: *mut u32,
+        mark_cap: u32,
+    ) -> i32;
     fn anatomist_c_last_query_json(out_len: *mut usize) -> *const u8;
     fn anatomist_c_last_error(out_len: *mut usize) -> *const u8;
     fn anatomist_c_conn_in_tx(conn_slot: u8) -> i32;
+    fn anatomist_c_conn_is_open(conn_slot: u8) -> i32;
+    fn anatomist_c_conn_shm_busy_probes(conn_slot: u8) -> u32;
+    fn anatomist_c_conn_snapshot_frame(conn_slot: u8, out_frame: *mut u32) -> i32;
+    fn anatomist_c_last_extended_rc() -> i32;
     fn anatomist_c_memory_used() -> i64;
 }
 
@@ -96,8 +110,46 @@ pub struct VfsEvent {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShmLockSnapshot {
-    pub shared_holders: [u16; SQLITE_SHM_NLOCK],
+    pub shared_holders: [u32; SQLITE_SHM_NLOCK],
     pub excl_holder: [i8; SQLITE_SHM_NLOCK],
+    pub shared_conn_slots: [Vec<u8>; SQLITE_SHM_NLOCK],
+    pub excl_conn_slot: [Option<u8>; SQLITE_SHM_NLOCK],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReaderSlotSnapshot {
+    pub conn_slot: u8,
+    pub is_open: bool,
+    pub in_tx: bool,
+    pub read_mark_slot: Option<u8>,
+    pub read_mark_frame: Option<u32>,
+    pub snapshot_frame: Option<u32>,
+    pub shm_busy_probes: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadMarkSlotDetail {
+    pub slot: u8,
+    pub lock_name: String,
+    pub mark_frame: Option<u32>,
+    pub unused: bool,
+    pub holder_conns: Vec<u8>,
+    pub excl_conn: Option<u8>,
+    pub blocks_backfill: bool,
+    pub blocks_truncate: bool,
+    pub blocks_truncate_indirect: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotIsolationSummary {
+    pub mx_frame: u32,
+    pub n_backfill: u32,
+    pub mx_safe_frame: u32,
+    pub starved_frames: u32,
+    pub starved_frame_bytes: usize,
+    pub wal_unreclaimable_bytes: usize,
+    pub read_mark_slots: [ReadMarkSlotDetail; 5],
+    pub readers: Vec<ReaderSlotSnapshot>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,16 +157,18 @@ pub struct EngineSnapshot {
     pub main_db_len: usize,
     pub wal_len: usize,
     pub shm_len: usize,
-    pub conn_in_tx: [bool; 3],
+    pub conn_in_tx: [bool; MAX_CONNS],
     pub db_header: Option<DbHeader>,
     pub btree_pages: Vec<BTreePageDecoded>,
     pub wal: Option<WalFileDecoded>,
     pub shm: Option<ShmDecoded>,
     pub shm_locks: ShmLockSnapshot,
+    pub isolation: SnapshotIsolationSummary,
     pub vfs_events: Vec<VfsEvent>,
     pub last_query: QueryResult,
     pub last_checkpoint: Option<CheckpointResult>,
     pub last_error: Option<String>,
+    pub last_extended_rc: i32,
 }
 
 static LAST_CKPT: Mutex<Option<CheckpointResult>> = Mutex::new(None);
@@ -158,6 +212,15 @@ pub fn exec_sql(conn_slot: u8, sql: &str) -> Result<QueryResult, String> {
         c_last_query()
     } else {
         Err(format!("SQL error ({rc}): {}", c_last_error()))
+    }
+}
+
+pub fn close_conn(conn_slot: u8) -> Result<(), String> {
+    let rc = unsafe { anatomist_c_close_conn(conn_slot) };
+    if rc == SQLITE_OK {
+        Ok(())
+    } else {
+        Err(format!("close_conn failed ({rc}): {}", c_last_error()))
     }
 }
 
@@ -262,9 +325,155 @@ pub fn snapshot() -> Result<EngineSnapshot, String> {
     let wal = decode_wal(&wal_bytes).ok();
     let shm = decode_shm(&shm_bytes).ok();
 
-    let mut shared = [0u16; SQLITE_SHM_NLOCK];
+    let mut shared = [0u32; SQLITE_SHM_NLOCK];
     let mut excl = [-1i8; SQLITE_SHM_NLOCK];
-    unsafe { anatomist_c_shm_locks(shared.as_mut_ptr(), excl.as_mut_ptr()) };
+    let _ = unsafe {
+        anatomist_c_shm_locks(
+            shared.as_mut_ptr(),
+            excl.as_mut_ptr(),
+            SQLITE_SHM_NLOCK as u32,
+        )
+    };
+    let mut handle_owners = [-1i8; MAX_HANDLES];
+    let _ = unsafe { anatomist_c_handle_owners(handle_owners.as_mut_ptr(), MAX_HANDLES as u32) };
+
+    let mut shared_conn_slots: [Vec<u8>; SQLITE_SHM_NLOCK] = std::array::from_fn(|_| Vec::new());
+    let mut excl_conn_slot: [Option<u8>; SQLITE_SHM_NLOCK] = [None; SQLITE_SHM_NLOCK];
+    for lk in 0..SQLITE_SHM_NLOCK {
+        for (h, &owner) in handle_owners.iter().enumerate() {
+            if (shared[lk] & (1u32 << h)) != 0 && owner >= 0 && (owner as usize) < MAX_CONNS {
+                shared_conn_slots[lk].push(owner as u8);
+            }
+        }
+        shared_conn_slots[lk].sort_unstable();
+        shared_conn_slots[lk].dedup();
+
+        if excl[lk] >= 0 && (excl[lk] as usize) < MAX_HANDLES {
+            let owner = handle_owners[excl[lk] as usize];
+            if owner >= 0 && (owner as usize) < MAX_CONNS {
+                excl_conn_slot[lk] = Some(owner as u8);
+            }
+        }
+    }
+
+    let mut mx_frame = 0u32;
+    let mut n_backfill = 0u32;
+    let mut read_marks = [
+        0u32,
+        READMARK_NOT_USED,
+        READMARK_NOT_USED,
+        READMARK_NOT_USED,
+        READMARK_NOT_USED,
+    ];
+    let shm_mapped = unsafe {
+        anatomist_c_shm_live_marks(&mut mx_frame, &mut n_backfill, read_marks.as_mut_ptr(), 5)
+    } == 1;
+
+    let page_size = wal
+        .as_ref()
+        .map(|w| w.header.page_size as usize)
+        .or_else(|| shm.as_ref().map(|s| s.header_0.page_size as usize))
+        .or_else(|| db_header.as_ref().map(|d| d.page_size as usize))
+        .unwrap_or(4096);
+
+    let mut mx_safe_frame = if shm_mapped { mx_frame } else { 0 };
+    let read_mark_slots: [ReadMarkSlotDetail; 5] = std::array::from_fn(|slot| {
+        let lock_idx = 3 + slot;
+        let holder_conns = shared_conn_slots[lock_idx].clone();
+        let held = !holder_conns.is_empty();
+        let raw_mark = read_marks[slot];
+        let unused = !shm_mapped || (slot >= 1 && raw_mark == READMARK_NOT_USED);
+        let mark_frame = if !shm_mapped || raw_mark == READMARK_NOT_USED {
+            None
+        } else {
+            Some(raw_mark)
+        };
+        let (blocks_backfill, blocks_truncate, blocks_truncate_indirect) = if !shm_mapped {
+            (false, false, false)
+        } else if slot == 0 {
+            if held {
+                mx_safe_frame = mx_safe_frame.min(n_backfill);
+            }
+            (
+                held && n_backfill < mx_frame,
+                false,
+                held && n_backfill < mx_frame,
+            )
+        } else {
+            let valid_mark = raw_mark != READMARK_NOT_USED;
+            if held && valid_mark {
+                mx_safe_frame = mx_safe_frame.min(raw_mark);
+            }
+            (held && valid_mark && raw_mark < mx_frame, held, false)
+        };
+        ReadMarkSlotDetail {
+            slot: slot as u8,
+            lock_name: format!("READ{slot}"),
+            mark_frame,
+            unused,
+            holder_conns,
+            excl_conn: excl_conn_slot[lock_idx],
+            blocks_backfill,
+            blocks_truncate,
+            blocks_truncate_indirect,
+        }
+    });
+
+    let starved_frames = if shm_mapped {
+        mx_frame.saturating_sub(mx_safe_frame)
+    } else {
+        0
+    };
+    let starved_frame_bytes = (starved_frames as usize).saturating_mul(24 + page_size);
+    let any_blocks_truncate = read_mark_slots
+        .iter()
+        .any(|s| s.blocks_truncate || s.blocks_truncate_indirect);
+    let wal_unreclaimable_bytes = if wal_bytes.is_empty() || !any_blocks_truncate {
+        0
+    } else {
+        wal_bytes.len()
+    };
+
+    let conn_in_tx: [bool; MAX_CONNS] =
+        std::array::from_fn(|slot| unsafe { anatomist_c_conn_in_tx(slot as u8) != 0 });
+    let mut readers = Vec::with_capacity(MAX_CONNS);
+    for (slot, &in_tx) in conn_in_tx.iter().enumerate() {
+        let slot_u8 = slot as u8;
+        let is_open = unsafe { anatomist_c_conn_is_open(slot_u8) != 0 };
+        let shm_busy_probes = unsafe { anatomist_c_conn_shm_busy_probes(slot_u8) };
+        let read_mark_slot = read_mark_slots
+            .iter()
+            .find(|rm| rm.holder_conns.contains(&slot_u8))
+            .map(|rm| rm.slot);
+        let read_mark_frame = read_mark_slot.and_then(|s| read_mark_slots[s as usize].mark_frame);
+        let mut snap_frame_val = 0u32;
+        let snapshot_frame = if read_mark_slot.is_some()
+            && unsafe { anatomist_c_conn_snapshot_frame(slot_u8, &mut snap_frame_val) != 0 }
+        {
+            Some(snap_frame_val)
+        } else {
+            None
+        };
+        readers.push(ReaderSlotSnapshot {
+            conn_slot: slot_u8,
+            is_open,
+            in_tx,
+            read_mark_slot,
+            read_mark_frame,
+            snapshot_frame,
+            shm_busy_probes,
+        });
+    }
+    let isolation = SnapshotIsolationSummary {
+        mx_frame: if shm_mapped { mx_frame } else { 0 },
+        n_backfill: if shm_mapped { n_backfill } else { 0 },
+        mx_safe_frame,
+        starved_frames,
+        starved_frame_bytes,
+        wal_unreclaimable_bytes,
+        read_mark_slots,
+        readers,
+    };
 
     let ev_count = unsafe { anatomist_c_event_count() };
     let mut vfs_events = Vec::with_capacity(ev_count as usize);
@@ -290,13 +499,7 @@ pub fn snapshot() -> Result<EngineSnapshot, String> {
     }
 
     let err_str = c_last_error();
-    let conn_in_tx = unsafe {
-        [
-            anatomist_c_conn_in_tx(0) != 0,
-            anatomist_c_conn_in_tx(1) != 0,
-            anatomist_c_conn_in_tx(2) != 0,
-        ]
-    };
+    let last_extended_rc = unsafe { anatomist_c_last_extended_rc() };
 
     Ok(EngineSnapshot {
         main_db_len: main_bytes.len(),
@@ -310,7 +513,10 @@ pub fn snapshot() -> Result<EngineSnapshot, String> {
         shm_locks: ShmLockSnapshot {
             shared_holders: shared,
             excl_holder: excl,
+            shared_conn_slots,
+            excl_conn_slot,
         },
+        isolation,
         vfs_events,
         last_query: c_last_query()?,
         last_checkpoint: LAST_CKPT.lock().unwrap_or_else(|e| e.into_inner()).clone(),
@@ -319,5 +525,6 @@ pub fn snapshot() -> Result<EngineSnapshot, String> {
         } else {
             Some(err_str)
         },
+        last_extended_rc,
     })
 }

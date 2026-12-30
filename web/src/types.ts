@@ -146,6 +146,41 @@ export interface ShmDecoded {
 export interface ShmLockSnapshot {
   shared_holders: number[];
   excl_holder: number[];
+  shared_conn_slots: number[][];
+  excl_conn_slot: (number | null)[];
+}
+
+export interface ReaderSlotSnapshot {
+  conn_slot: number;
+  is_open: boolean;
+  in_tx: boolean;
+  read_mark_slot: number | null;
+  read_mark_frame: number | null;
+  snapshot_frame: number | null;
+  shm_busy_probes: number;
+}
+
+export interface ReadMarkSlotDetail {
+  slot: number;
+  lock_name: string;
+  mark_frame: number | null;
+  unused: boolean;
+  holder_conns: number[];
+  excl_conn: number | null;
+  blocks_backfill: boolean;
+  blocks_truncate: boolean;
+  blocks_truncate_indirect: boolean;
+}
+
+export interface SnapshotIsolationSummary {
+  mx_frame: number;
+  n_backfill: number;
+  mx_safe_frame: number;
+  starved_frames: number;
+  starved_frame_bytes: number;
+  wal_unreclaimable_bytes: number;
+  read_mark_slots: ReadMarkSlotDetail[];
+  readers: ReaderSlotSnapshot[];
 }
 
 export interface VfsEvent {
@@ -177,16 +212,18 @@ export interface EngineSnapshot {
   main_db_len: number;
   wal_len: number;
   shm_len: number;
-  conn_in_tx: [boolean, boolean, boolean];
+  conn_in_tx: boolean[];
   db_header: DbHeader | null;
   btree_pages: BTreePageDecoded[];
   wal: WalFileDecoded | null;
   shm: ShmDecoded | null;
   shm_locks: ShmLockSnapshot;
+  isolation: SnapshotIsolationSummary;
   vfs_events: VfsEvent[];
   last_query: QueryResult;
   last_checkpoint: CheckpointResult | null;
   last_error: string | null;
+  last_extended_rc: number;
 }
 
 export interface ByteEditRecord {

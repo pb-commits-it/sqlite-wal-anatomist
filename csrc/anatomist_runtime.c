@@ -29,6 +29,7 @@ int anatomist_open_conn(uint8_t slot) {
   }
   sqlite3_db_config(db, SQLITE_DBCONFIG_DEFENSIVE, 1, (void *)0);
   sqlite3_db_config(db, SQLITE_DBCONFIG_TRUSTED_SCHEMA, 0, (void *)0);
+  sqlite3_db_config(db, SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, 1, (void *)0);
   sqlite3_limit(db, SQLITE_LIMIT_SQL_LENGTH, (int)ANATOMIST_SQL_MAX_LEN);
   sqlite3_limit(db, SQLITE_LIMIT_LENGTH, 262144);
   sqlite3_limit(db, SQLITE_LIMIT_COMPOUND_SELECT, 16);
@@ -116,6 +117,32 @@ int anatomist_c_init(uint32_t page_size) {
     return rc;
   }
   return SQLITE_OK;
+}
+
+int anatomist_c_close_conn(uint8_t conn_slot) {
+  if (conn_slot >= ANATOMIST_MAX_CONNS) {
+    anatomist_set_error("invalid connection slot");
+    return SQLITE_RANGE;
+  }
+  if (!g_conns[conn_slot]) {
+    return SQLITE_OK;
+  }
+  g_arena.active_conn_slot = conn_slot;
+  sqlite3_stmt *stmt = NULL;
+  while ((stmt = sqlite3_next_stmt(g_conns[conn_slot], NULL)) != NULL) {
+    sqlite3_finalize(stmt);
+  }
+  int rc = sqlite3_close_v2(g_conns[conn_slot]);
+  g_conns[conn_slot] = NULL;
+  g_arena.conn_has_snapshot[conn_slot] = 0;
+  g_arena.conn_snapshot_is_read0[conn_slot] = 0;
+  g_arena.conn_snapshot_frame[conn_slot] = 0;
+  g_arena.conn_snapshot_salt1[conn_slot] = 0;
+  g_arena.conn_snapshot_salt2[conn_slot] = 0;
+  if (rc != SQLITE_OK) {
+    anatomist_set_error("sqlite3_close_v2 failed");
+  }
+  return rc;
 }
 
 int anatomist_c_checkpoint(uint8_t mode, int *out_log, int *out_ckpt) {
@@ -214,8 +241,13 @@ int anatomist_c_power_cut(uint32_t drop_tail_frames) {
   anatomist_arena_wipe_shm();
   for (int i = 0; i < ANATOMIST_MAX_HANDLES; i++) {
     g_arena.handle_used[i] = 0;
+    g_arena.handle_conn_slot[i] = -1;
     g_arena.handle_lock_level[i] = SQLITE_LOCK_NONE;
   }
+  for (int i = 0; i < ANATOMIST_MAX_CONNS; i++) {
+    g_arena.conn_shm_busy_probes[i] = 0;
+  }
+  g_arena.last_extended_rc = SQLITE_OK;
 
   int rc = anatomist_buf_truncate(&g_arena.main_db, 0);
   if (rc == SQLITE_OK) g_arena.main_db.sync_len = 0;
@@ -278,9 +310,44 @@ const AnatomistVfsEvent *anatomist_c_event_at(uint32_t idx) {
   return &g_arena.events[(start + idx) % ANATOMIST_MAX_EVENTS];
 }
 
-void anatomist_c_shm_locks(uint16_t out_shared[SQLITE_SHM_NLOCK], int8_t out_excl[SQLITE_SHM_NLOCK]) {
-  memcpy(out_shared, g_arena.shared_holders, sizeof(uint16_t) * SQLITE_SHM_NLOCK);
+int anatomist_c_shm_locks(uint32_t *out_shared, int8_t *out_excl, uint32_t cap) {
+  if (!out_shared || !out_excl || cap < (uint32_t)SQLITE_SHM_NLOCK) {
+    return SQLITE_MISUSE;
+  }
+  memcpy(out_shared, g_arena.shared_holders, sizeof(uint32_t) * SQLITE_SHM_NLOCK);
   memcpy(out_excl, g_arena.excl_holder, sizeof(int8_t) * SQLITE_SHM_NLOCK);
+  return SQLITE_OK;
+}
+
+int anatomist_c_handle_owners(int8_t *out_owners, uint32_t cap) {
+  if (!out_owners || cap < (uint32_t)ANATOMIST_MAX_HANDLES) {
+    return SQLITE_MISUSE;
+  }
+  memcpy(out_owners, g_arena.handle_conn_slot, sizeof(int8_t) * ANATOMIST_MAX_HANDLES);
+  return SQLITE_OK;
+}
+
+int anatomist_c_shm_live_marks(uint32_t *out_mx_frame, uint32_t *out_n_backfill,
+                               uint32_t *out_read_marks, uint32_t mark_cap) {
+  if (!out_mx_frame || !out_n_backfill || !out_read_marks || mark_cap < 5u) {
+    return -1;
+  }
+  if (!g_arena.shm_exists || !g_arena.shm_regions[0] || g_arena.shm_len < 136u) {
+    *out_mx_frame = 0u;
+    *out_n_backfill = 0u;
+    out_read_marks[0] = 0u;
+    for (int i = 1; i < 5; i++) {
+      out_read_marks[i] = 0xffffffffu;
+    }
+    return 0;
+  }
+  const uint8_t *shm0 = g_arena.shm_regions[0];
+  *out_mx_frame = anatomist_read_u32_le(shm0 + 16);
+  *out_n_backfill = anatomist_read_u32_le(shm0 + 96);
+  for (int i = 0; i < 5; i++) {
+    out_read_marks[i] = anatomist_read_u32_le(shm0 + 100 + i * 4);
+  }
+  return 1;
 }
 
 const char *anatomist_c_last_error(size_t *out_len) {
@@ -291,6 +358,42 @@ const char *anatomist_c_last_error(size_t *out_len) {
 int anatomist_c_conn_in_tx(uint8_t conn_slot) {
   if (conn_slot >= ANATOMIST_MAX_CONNS || !g_conns[conn_slot]) return 0;
   return sqlite3_get_autocommit(g_conns[conn_slot]) == 0 ? 1 : 0;
+}
+
+int anatomist_c_conn_is_open(uint8_t conn_slot) {
+  return (conn_slot < ANATOMIST_MAX_CONNS && g_conns[conn_slot] != NULL) ? 1 : 0;
+}
+
+uint32_t anatomist_c_conn_shm_busy_probes(uint8_t conn_slot) {
+  if (conn_slot >= ANATOMIST_MAX_CONNS) return 0u;
+  return g_arena.conn_shm_busy_probes[conn_slot];
+}
+
+int anatomist_c_conn_snapshot_frame(uint8_t conn_slot, uint32_t *out_frame) {
+  if (conn_slot >= ANATOMIST_MAX_CONNS || !out_frame || !g_arena.conn_has_snapshot[conn_slot]) {
+    return 0;
+  }
+  if (g_arena.conn_snapshot_is_read0[conn_slot]) {
+    if (!g_arena.shm_exists || !g_arena.shm_regions[0] || g_arena.shm_len < 136u ||
+        g_arena.wal.work_len == 0u) {
+      return 0;
+    }
+    const uint8_t *shm0 = g_arena.shm_regions[0];
+    uint32_t cur_mx = anatomist_read_u32_le(shm0 + 16);
+    uint32_t cur_s1 = anatomist_read_u32_be(shm0 + 32);
+    uint32_t cur_s2 = anatomist_read_u32_be(shm0 + 36);
+    if (cur_s1 != g_arena.conn_snapshot_salt1[conn_slot] ||
+        cur_s2 != g_arena.conn_snapshot_salt2[conn_slot] ||
+        cur_mx < g_arena.conn_snapshot_frame[conn_slot]) {
+      return 0;
+    }
+  }
+  *out_frame = g_arena.conn_snapshot_frame[conn_slot];
+  return 1;
+}
+
+int32_t anatomist_c_last_extended_rc(void) {
+  return g_arena.last_extended_rc;
 }
 
 int64_t anatomist_c_memory_used(void) {

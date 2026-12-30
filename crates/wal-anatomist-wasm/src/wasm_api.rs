@@ -7,7 +7,7 @@
 #![allow(unsafe_code)]
 
 use crate::engine::{
-    arena_len, arena_read_into, checkpoint, corrupt_byte, exec_sql, init_engine,
+    arena_len, arena_read_into, checkpoint, close_conn, corrupt_byte, exec_sql, init_engine,
     simulate_power_cut, snapshot, truncate_wal, CheckpointMode,
 };
 use crate::ArenaFile;
@@ -84,6 +84,17 @@ pub unsafe extern "C" fn anatomist_exec_sql(
         return ERR_INVALID_ARG;
     };
     let res = exec_sql(conn_slot, &sql);
+    refresh_snapshot();
+    if res.is_ok() {
+        0
+    } else {
+        ERR_EXEC
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn anatomist_close_conn(conn_slot: u8) -> i32 {
+    let res = close_conn(conn_slot);
     refresh_snapshot();
     if res.is_ok() {
         0

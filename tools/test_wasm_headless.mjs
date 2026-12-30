@@ -141,11 +141,44 @@ assert.throws(
   "WASM linear memory must be capped at <= 64 MiB (--max-memory=67108864)"
 );
 
+// Test 4: 6-connection multi-reader aReadMark[1..4] isolation, R5 READ4 slot-sharing, stepped backfill & close_conn
+assert.equal(ex.anatomist_init(4096), 0);
+assert.equal(execSql(0, "CREATE TABLE ledger(id INTEGER PRIMARY KEY, label TEXT);"), 0);
+assert.equal(ex.anatomist_checkpoint(3), 0);
+for (let r = 1; r <= 4; r++) {
+  assert.equal(execSql(0, `BEGIN; INSERT INTO ledger VALUES (${r}, 'r${r}'); COMMIT;`), 0);
+  assert.equal(execSql(r, "BEGIN; SELECT count(*) FROM ledger;"), 0);
+  assert.deepEqual(readSnapshot().last_query.rows, [[String(r)]]);
+}
+assert.equal(execSql(0, "BEGIN; INSERT INTO ledger VALUES (5, 'r5'); COMMIT;"), 0);
+assert.equal(execSql(5, "BEGIN; SELECT count(*) FROM ledger;"), 0);
+const sMulti = readSnapshot();
+assert.deepEqual(sMulti.last_query.rows, [["5"]], "R5 shares READ4 and sees snapshot F5 (5 rows)");
+assert.deepEqual(sMulti.isolation.read_mark_slots[4].holder_conns, [4, 5]);
+assert.equal(sMulti.isolation.readers[5].read_mark_slot, 4);
+assert.equal(sMulti.isolation.readers[5].read_mark_frame, 4);
+assert.equal(sMulti.isolation.readers[5].snapshot_frame, 5);
+assert.ok(sMulti.isolation.readers[5].shm_busy_probes > 0, "R5 records xShmLock BUSY probes");
+
+assert.equal(ex.anatomist_checkpoint(0), 0);
+assert.equal(readSnapshot().isolation.n_backfill, 1);
+for (const [slot, expectedBackfill] of [[1, 2], [2, 3], [3, 4], [4, 4]]) {
+  assert.equal(execSql(slot, "COMMIT;"), 0);
+  assert.equal(ex.anatomist_checkpoint(0), 0);
+  assert.equal(readSnapshot().isolation.n_backfill, expectedBackfill);
+}
+assert.equal(ex.anatomist_checkpoint(3), 5, "TRUNCATE stays SQLITE_BUSY while R5 shares READ4");
+assert.ok(ex.anatomist_arena_len(1) > 0);
+assert.equal(ex.anatomist_close_conn(5), 0, "anatomist_close_conn releases R5 lock cleanly");
+assert.equal(ex.anatomist_checkpoint(3), 0);
+assert.equal(ex.anatomist_arena_len(1), 0, "WAL resets to 0 B after R5 closes");
+
 console.log(JSON.stringify({
   ok: true,
   wasmBytes: wasmBytes.length,
   wasmKiB: Number((wasmBytes.length / 1024).toFixed(1)),
   recoveredRows: sRecovered.last_query.rows,
   busyBlockedTruncate: true,
+  multiReaderSlotSharingVerified: true,
   walLenAfterRelease: ex.anatomist_arena_len(1),
 }, null, 2));

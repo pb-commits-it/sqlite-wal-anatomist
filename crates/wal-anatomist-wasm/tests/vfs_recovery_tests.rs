@@ -1,8 +1,9 @@
 use std::sync::Mutex;
 use wal_anatomist_wasm::engine::{
-    checkpoint, corrupt_byte, exec_sql, init_engine, memory_used, read_arena, simulate_power_cut,
-    snapshot, truncate_wal, CheckpointMode,
+    checkpoint, close_conn, corrupt_byte, exec_sql, init_engine, memory_used, read_arena,
+    simulate_power_cut, snapshot, truncate_wal, CheckpointMode,
 };
+use wal_anatomist_wasm::shm::READMARK_NOT_USED;
 use wal_anatomist_wasm::wal::FrameStatus;
 use wal_anatomist_wasm::ArenaFile;
 
@@ -252,4 +253,304 @@ fn power_cut_drops_tail_frames_and_recovers_mid_frame_truncation() {
 
     let rows2 = exec_sql(0, "SELECT id, v FROM items ORDER BY id;").expect("select after trunc");
     assert_eq!(rows2.rows, vec![vec![s("1"), s("keep")]]);
+}
+
+#[test]
+fn multi_reader_snapshot_isolation_slot_sharing_and_stepped_backfill() {
+    let _g = lock_engine();
+    init_engine(4096).expect("init engine");
+    exec_sql(
+        0,
+        "CREATE TABLE ledger (id INTEGER PRIMARY KEY, label TEXT NOT NULL);",
+    )
+    .expect("create ledger");
+    let _ = checkpoint(CheckpointMode::Truncate).expect("truncate schema ckpt");
+
+    // Pin R1..R4 at F1..F4, then commit F5 so all 4 dynamic read-mark slots are occupied behind mxFrame=5.
+    exec_sql(0, "BEGIN; INSERT INTO ledger VALUES (1, 'r1'); COMMIT;").expect("f1");
+    assert_eq!(
+        exec_sql(1, "BEGIN; SELECT count(*) FROM ledger;")
+            .expect("pin R1")
+            .rows,
+        vec![vec![s("1")]]
+    );
+    exec_sql(0, "BEGIN; INSERT INTO ledger VALUES (2, 'r2'); COMMIT;").expect("f2");
+    assert_eq!(
+        exec_sql(2, "BEGIN; SELECT count(*) FROM ledger;")
+            .expect("pin R2")
+            .rows,
+        vec![vec![s("2")]]
+    );
+    exec_sql(0, "BEGIN; INSERT INTO ledger VALUES (3, 'r3'); COMMIT;").expect("f3");
+    assert_eq!(
+        exec_sql(3, "BEGIN; SELECT count(*) FROM ledger;")
+            .expect("pin R3")
+            .rows,
+        vec![vec![s("3")]]
+    );
+    exec_sql(0, "BEGIN; INSERT INTO ledger VALUES (4, 'r4'); COMMIT;").expect("f4");
+    assert_eq!(
+        exec_sql(4, "BEGIN; SELECT count(*) FROM ledger;")
+            .expect("pin R4")
+            .rows,
+        vec![vec![s("4")]]
+    );
+    exec_sql(0, "BEGIN; INSERT INTO ledger VALUES (5, 'r5'); COMMIT;").expect("f5");
+
+    // B1: R5 succeeds by sharing READ4 (mark F4) while observing snapshot F5 (5 rows).
+    let r5_res = exec_sql(5, "BEGIN; SELECT count(*) FROM ledger;").expect("pin R5 shares READ4");
+    assert_eq!(r5_res.rows, vec![vec![s("5")]]);
+
+    // All 5 readers remain isolated at their exact snapshots.
+    for (slot, expected) in [(1u8, "1"), (2, "2"), (3, "3"), (4, "4"), (5, "5")] {
+        let q = exec_sql(slot, "SELECT count(*) FROM ledger;").expect("reader count");
+        assert_eq!(q.rows, vec![vec![s(expected)]], "slot {slot} row count");
+    }
+
+    let snap = snapshot().expect("snapshot after R5 pin");
+    let shm = snap.shm.as_ref().expect("shm mapped");
+    let iso = &snap.isolation;
+
+    // Cross-check anatomist_c_shm_live_marks() against pure-Rust decode_shm().
+    assert_eq!(iso.mx_frame, shm.header_0.mx_frame);
+    assert_eq!(iso.n_backfill, shm.ckpt_info.n_backfill);
+    for (idx, detail) in iso.read_mark_slots.iter().enumerate() {
+        let raw_mark = shm.ckpt_info.read_marks[idx];
+        let expected_mark = if raw_mark == READMARK_NOT_USED {
+            None
+        } else {
+            Some(raw_mark)
+        };
+        assert_eq!(detail.mark_frame, expected_mark, "slot {idx} mark parity");
+    }
+
+    assert_eq!(iso.mx_frame, 5);
+    assert_eq!(iso.n_backfill, 0);
+    assert_eq!(iso.mx_safe_frame, 1);
+    assert_eq!(iso.starved_frames, 4);
+    assert_eq!(iso.starved_frame_bytes, 4 * (24 + 4096));
+    assert_eq!(iso.wal_unreclaimable_bytes, snap.wal_len);
+    assert_eq!(iso.read_mark_slots[4].mark_frame, Some(4));
+    assert_eq!(iso.read_mark_slots[4].holder_conns, vec![4, 5]);
+
+    let r5 = iso
+        .readers
+        .iter()
+        .find(|r| r.conn_slot == 5)
+        .expect("R5 snapshot entry");
+    assert!(r5.is_open && r5.in_tx);
+    assert_eq!(r5.read_mark_slot, Some(4));
+    assert_eq!(r5.read_mark_frame, Some(4));
+    assert_eq!(r5.snapshot_frame, Some(5));
+    assert!(
+        r5.shm_busy_probes > 0,
+        "R5 should record xShmLock BUSY probes when probing READ1..READ4"
+    );
+
+    // PASSIVE backfills up to R1's mark (1/5).
+    let p1 = checkpoint(CheckpointMode::Passive).expect("passive while R1..R5 pinned");
+    assert_eq!(p1.checkpointed_frames, 1);
+    assert_eq!(p1.log_frames, 5);
+
+    // Release R1 -> R2 -> R3 -> R4 sequentially; nBackfill steps 2 -> 3 -> 4 -> 4 (capped by R5!).
+    for (slot, expected_backfill) in [(1u8, 2u32), (2, 3), (3, 4), (4, 4)] {
+        exec_sql(slot, "COMMIT;").expect("release reader");
+        let p = checkpoint(CheckpointMode::Passive).expect("stepped passive");
+        assert_eq!(p.checkpointed_frames, expected_backfill as i32);
+        let s_step = snapshot().expect("stepped snapshot");
+        assert_eq!(
+            s_step.isolation.n_backfill, expected_backfill,
+            "after releasing R{slot}"
+        );
+    }
+
+    // TRUNCATE remains SQLITE_BUSY while R5 holds READ4.
+    let busy_trunc = checkpoint(CheckpointMode::Truncate).expect("truncate while R5 pinned");
+    assert!(busy_trunc.busy);
+    assert!(!read_arena(ArenaFile::Wal).is_empty());
+
+    // Releasing R5 lets TRUNCATE reset -wal to 0 B.
+    exec_sql(5, "COMMIT;").expect("release R5");
+    let ok_trunc = checkpoint(CheckpointMode::Truncate).expect("truncate after R5 release");
+    assert!(!ok_trunc.busy);
+    assert_eq!(ok_trunc.rc, 0);
+    assert_eq!(ok_trunc.log_frames, 0);
+    assert_eq!(ok_trunc.checkpointed_frames, 0);
+    assert_eq!(read_arena(ArenaFile::Wal).len(), 0);
+    let final_snap = snapshot().expect("final snapshot");
+    assert_eq!(final_snap.isolation.n_backfill, 0);
+}
+
+#[test]
+fn two_readers_at_same_frame_share_read_mark_slot() {
+    let _g = lock_engine();
+    init_engine(4096).expect("init engine");
+    exec_sql(
+        0,
+        "CREATE TABLE ledger (id INTEGER PRIMARY KEY, label TEXT);",
+    )
+    .expect("create");
+    let _ = checkpoint(CheckpointMode::Truncate).expect("ckpt");
+
+    exec_sql(0, "BEGIN; INSERT INTO ledger VALUES (1, 'a'); COMMIT;").expect("f1");
+    exec_sql(0, "BEGIN; INSERT INTO ledger VALUES (2, 'b'); COMMIT;").expect("f2");
+
+    exec_sql(1, "BEGIN; SELECT count(*) FROM ledger;").expect("pin R1 at F2");
+    exec_sql(2, "BEGIN; SELECT count(*) FROM ledger;").expect("pin R2 at F2");
+
+    let snap = snapshot().expect("snapshot");
+    assert_eq!(snap.isolation.read_mark_slots[1].mark_frame, Some(2));
+    assert_eq!(snap.isolation.read_mark_slots[1].holder_conns, vec![1, 2]);
+}
+
+#[test]
+fn stale_reader_write_upgrade_returns_sqlite_busy_snapshot() {
+    let _g = lock_engine();
+    init_engine(4096).expect("init engine");
+    exec_sql(
+        0,
+        "CREATE TABLE ledger (id INTEGER PRIMARY KEY, label TEXT);",
+    )
+    .expect("create");
+    let _ = checkpoint(CheckpointMode::Truncate).expect("ckpt");
+
+    exec_sql(0, "BEGIN; INSERT INTO ledger VALUES (1, 'v1'); COMMIT;").expect("f1");
+    assert_eq!(
+        exec_sql(1, "BEGIN; SELECT count(*) FROM ledger;")
+            .expect("pin R1 at F1")
+            .rows,
+        vec![vec![s("1")]]
+    );
+    exec_sql(0, "BEGIN; INSERT INTO ledger VALUES (2, 'v2'); COMMIT;").expect("f2");
+
+    let err = exec_sql(1, "INSERT INTO ledger VALUES (99, 'stale');")
+        .expect_err("stale reader write upgrade must fail with SQLITE_BUSY_SNAPSHOT");
+    assert!(err.contains("(5)"), "expected primary rc=5, got: {err}");
+    let snap = snapshot().expect("snapshot after BUSY_SNAPSHOT");
+    assert_eq!(
+        snap.last_extended_rc, 517,
+        "expected SQLITE_BUSY_SNAPSHOT (517)"
+    );
+
+    // Reader keeps its pinned snapshot intact after the rejected write.
+    let still = exec_sql(1, "SELECT count(*) FROM ledger;").expect("R1 re-read");
+    assert_eq!(still.rows, vec![vec![s("1")]]);
+}
+
+#[test]
+fn read0_allows_truncate_when_backfilled_and_blocks_indirectly_when_behind() {
+    let _g = lock_engine();
+    init_engine(4096).expect("init engine");
+    exec_sql(
+        0,
+        "CREATE TABLE ledger (id INTEGER PRIMARY KEY, label TEXT);",
+    )
+    .expect("create");
+    let _ = checkpoint(CheckpointMode::Truncate).expect("ckpt");
+
+    exec_sql(0, "BEGIN; INSERT INTO ledger VALUES (1, 'a'); COMMIT;").expect("f1");
+    exec_sql(0, "BEGIN; INSERT INTO ledger VALUES (2, 'b'); COMMIT;").expect("f2");
+    exec_sql(0, "BEGIN; INSERT INTO ledger VALUES (3, 'c'); COMMIT;").expect("f3");
+    let p = checkpoint(CheckpointMode::Passive).expect("passive backfill to mxFrame=3");
+    assert_eq!(p.checkpointed_frames, 3);
+    assert_eq!(p.log_frames, 3);
+
+    // R1 pins after full backfill -> acquires READ0 (main.db snapshot).
+    assert_eq!(
+        exec_sql(1, "BEGIN; SELECT count(*) FROM ledger;")
+            .expect("pin R1 on READ0")
+            .rows,
+        vec![vec![s("3")]]
+    );
+    let snap1 = snapshot().expect("snapshot with READ0 at parity");
+    let r0 = &snap1.isolation.read_mark_slots[0];
+    assert_eq!(r0.holder_conns, vec![1]);
+    assert!(!r0.blocks_backfill);
+    assert!(!r0.blocks_truncate);
+    assert!(!r0.blocks_truncate_indirect);
+    assert_eq!(snap1.isolation.mx_safe_frame, 3);
+    assert_eq!(snap1.isolation.wal_unreclaimable_bytes, 0);
+
+    // TRUNCATE succeeds cleanly while READ0 is held at parity.
+    let tr1 = checkpoint(CheckpointMode::Truncate).expect("truncate under READ0 parity");
+    assert!(!tr1.busy);
+    assert_eq!(tr1.rc, 0);
+    assert_eq!(read_arena(ArenaFile::Wal).len(), 0);
+    assert_eq!(
+        exec_sql(1, "SELECT count(*) FROM ledger;")
+            .expect("R1 still reads 3 rows from main.db")
+            .rows,
+        vec![vec![s("3")]]
+    );
+
+    // New frame while R1 holds READ0 -> indirect TRUNCATE block and F3 clears old WAL frame label.
+    exec_sql(0, "BEGIN; INSERT INTO ledger VALUES (4, 'd'); COMMIT;").expect("f4 new WAL gen");
+    let snap2 = snapshot().expect("snapshot with READ0 behind new WAL");
+    assert!(snap2.wal_len > 0);
+    assert!(snap2.isolation.read_mark_slots[0].blocks_backfill);
+    assert!(!snap2.isolation.read_mark_slots[0].blocks_truncate);
+    assert!(snap2.isolation.read_mark_slots[0].blocks_truncate_indirect);
+    assert_eq!(snap2.isolation.mx_safe_frame, 0);
+    assert_eq!(snap2.isolation.wal_unreclaimable_bytes, snap2.wal_len);
+    let r1_after = snap2
+        .isolation
+        .readers
+        .iter()
+        .find(|r| r.conn_slot == 1)
+        .expect("R1 entry");
+    assert_eq!(r1_after.read_mark_slot, Some(0));
+    assert_eq!(
+        r1_after.snapshot_frame, None,
+        "F3: READ0 snapshot_frame from old WAL generation must be cleared after WAL reset"
+    );
+
+    let p2 = checkpoint(CheckpointMode::Passive).expect("passive blocked by READ0");
+    assert_eq!(p2.checkpointed_frames, 0);
+    assert_eq!(p2.log_frames, 1);
+
+    let tr2 = checkpoint(CheckpointMode::Truncate).expect("truncate indirectly blocked by READ0");
+    assert!(tr2.busy);
+    assert_eq!(tr2.rc, 5);
+}
+
+#[test]
+fn close_last_connection_preserves_wal_with_no_ckpt_on_close() {
+    let _g = lock_engine();
+    init_engine(4096).expect("init engine");
+    exec_sql(
+        0,
+        "CREATE TABLE ledger (id INTEGER PRIMARY KEY, label TEXT);",
+    )
+    .expect("create");
+    let _ = checkpoint(CheckpointMode::Truncate).expect("ckpt");
+
+    exec_sql(
+        0,
+        "BEGIN; INSERT INTO ledger VALUES (1, 'keep-in-wal'); COMMIT;",
+    )
+    .expect("f1");
+    exec_sql(1, "BEGIN; SELECT count(*) FROM ledger;").expect("pin R1");
+    let wal_len_before = read_arena(ArenaFile::Wal).len();
+    assert!(wal_len_before > 32);
+
+    // Closing R1 releases its SHM lock and marks slot 1 closed.
+    close_conn(1).expect("close R1");
+    let snap_after_r1 = snapshot().expect("snapshot after closing R1");
+    assert!(!snap_after_r1.isolation.readers[1].is_open);
+    assert!(snap_after_r1.isolation.read_mark_slots[1]
+        .holder_conns
+        .is_empty());
+    assert_eq!(read_arena(ArenaFile::Wal).len(), wal_len_before);
+
+    // Closing the last open connection (slot 0) must NOT auto-checkpoint or delete -wal (R3).
+    close_conn(0).expect("close last open conn slot 0");
+    assert_eq!(
+        read_arena(ArenaFile::Wal).len(),
+        wal_len_before,
+        "SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE must preserve -wal when last connection closes"
+    );
+
+    // Reopening via exec_sql still observes the committed row in -wal.
+    let q = exec_sql(0, "SELECT label FROM ledger WHERE id = 1;").expect("reopen and query");
+    assert_eq!(q.rows, vec![vec![s("keep-in-wal")]]);
 }

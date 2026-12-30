@@ -53,6 +53,13 @@ void anatomist_arena_wipe_shm(void) {
     g_arena.shared_holders[i] = 0;
     g_arena.excl_holder[i] = -1;
   }
+  for (int i = 0; i < ANATOMIST_MAX_CONNS; i++) {
+    g_arena.conn_has_snapshot[i] = 0;
+    g_arena.conn_snapshot_is_read0[i] = 0;
+    g_arena.conn_snapshot_frame[i] = 0;
+    g_arena.conn_snapshot_salt1[i] = 0;
+    g_arena.conn_snapshot_salt2[i] = 0;
+  }
 }
 
 void anatomist_arena_reset(uint32_t page_size) {
@@ -75,6 +82,9 @@ void anatomist_arena_reset(uint32_t page_size) {
   }
   for (int i = 0; i < SQLITE_SHM_NLOCK; i++) {
     g_arena.excl_holder[i] = -1;
+  }
+  for (int i = 0; i < ANATOMIST_MAX_HANDLES; i++) {
+    g_arena.handle_conn_slot[i] = -1;
   }
 }
 
@@ -182,10 +192,33 @@ void anatomist_log_event(uint8_t file_kind, const char *op, uint32_t offset,
   }
 }
 
+void anatomist_clear_conn_snapshot_if_unpinned(uint8_t conn_slot) {
+  if (conn_slot >= ANATOMIST_MAX_CONNS) {
+    return;
+  }
+  for (int h = 0; h < ANATOMIST_MAX_HANDLES; h++) {
+    if (!g_arena.handle_used[h] || g_arena.handle_conn_slot[h] != (int8_t)conn_slot) {
+      continue;
+    }
+    uint32_t mask = (1u << (unsigned)h);
+    for (int lk = 3; lk < SQLITE_SHM_NLOCK; lk++) {
+      if ((g_arena.shared_holders[lk] & mask) != 0u) {
+        return;
+      }
+    }
+  }
+  g_arena.conn_has_snapshot[conn_slot] = 0;
+  g_arena.conn_snapshot_is_read0[conn_slot] = 0;
+  g_arena.conn_snapshot_frame[conn_slot] = 0;
+  g_arena.conn_snapshot_salt1[conn_slot] = 0;
+  g_arena.conn_snapshot_salt2[conn_slot] = 0;
+}
+
 int anatomist_alloc_handle(void) {
   for (int i = 0; i < ANATOMIST_MAX_HANDLES; i++) {
     if (!g_arena.handle_used[i]) {
       g_arena.handle_used[i] = 1;
+      g_arena.handle_conn_slot[i] = -1;
       g_arena.handle_lock_level[i] = SQLITE_LOCK_NONE;
       return i;
     }
@@ -197,13 +230,18 @@ void anatomist_free_handle(int handle_id) {
   if (handle_id < 0 || handle_id >= ANATOMIST_MAX_HANDLES) {
     return;
   }
-  uint16_t mask = (uint16_t)(1u << handle_id);
+  int8_t owner = g_arena.handle_conn_slot[handle_id];
+  uint32_t mask = (1u << (unsigned)handle_id);
   for (int i = 0; i < SQLITE_SHM_NLOCK; i++) {
-    g_arena.shared_holders[i] &= (uint16_t)~mask;
+    g_arena.shared_holders[i] &= ~mask;
     if (g_arena.excl_holder[i] == handle_id) {
       g_arena.excl_holder[i] = -1;
     }
   }
   g_arena.handle_lock_level[handle_id] = SQLITE_LOCK_NONE;
+  g_arena.handle_conn_slot[handle_id] = -1;
   g_arena.handle_used[handle_id] = 0;
+  if (owner >= 0 && owner < ANATOMIST_MAX_CONNS) {
+    anatomist_clear_conn_snapshot_if_unpinned((uint8_t)owner);
+  }
 }

@@ -10,8 +10,8 @@
 #define ANATOMIST_FILE_SHM  2
 #define ANATOMIST_FILE_TEMP 3
 
-#define ANATOMIST_MAX_CONNS       3
-#define ANATOMIST_MAX_HANDLES     16
+#define ANATOMIST_MAX_CONNS       6
+#define ANATOMIST_MAX_HANDLES     32
 #define ANATOMIST_MAX_TEMP_FILES  4
 #define ANATOMIST_MAX_SHM_REGIONS 8
 #define ANATOMIST_SHM_REGION_SIZE 32768u
@@ -65,15 +65,40 @@ typedef struct AnatomistArena {
   int      shm_exists;
   int      shm_open_count;
 
-  uint16_t shared_holders[SQLITE_SHM_NLOCK];
+  uint32_t shared_holders[SQLITE_SHM_NLOCK];
   int8_t   excl_holder[SQLITE_SHM_NLOCK];
   uint8_t  handle_used[ANATOMIST_MAX_HANDLES];
+  int8_t   handle_conn_slot[ANATOMIST_MAX_HANDLES];
   int      handle_lock_level[ANATOMIST_MAX_HANDLES];
+
+  /* Per-connection telemetry: xShmLock BUSY lock probes (normal walTryBeginRead probes, not query errors)
+   * and live WAL snapshot frame captured when a shared READ0..READ4 lock is granted. */
+  uint32_t conn_shm_busy_probes[ANATOMIST_MAX_CONNS];
+  uint8_t  conn_has_snapshot[ANATOMIST_MAX_CONNS];
+  uint8_t  conn_snapshot_is_read0[ANATOMIST_MAX_CONNS];
+  uint32_t conn_snapshot_frame[ANATOMIST_MAX_CONNS];
+  uint32_t conn_snapshot_salt1[ANATOMIST_MAX_CONNS];
+  uint32_t conn_snapshot_salt2[ANATOMIST_MAX_CONNS];
+  int32_t  last_extended_rc;
 
   AnatomistVfsEvent events[ANATOMIST_MAX_EVENTS];
   uint32_t          event_total;
   uint32_t          event_count;
 } AnatomistArena;
+
+static inline uint32_t anatomist_read_u32_le(const uint8_t *p) {
+  return ((uint32_t)p[0]) |
+         ((uint32_t)p[1] << 8) |
+         ((uint32_t)p[2] << 16) |
+         ((uint32_t)p[3] << 24);
+}
+
+static inline uint32_t anatomist_read_u32_be(const uint8_t *p) {
+  return ((uint32_t)p[0] << 24) |
+         ((uint32_t)p[1] << 16) |
+         ((uint32_t)p[2] << 8) |
+         ((uint32_t)p[3]);
+}
 
 extern AnatomistArena g_arena;
 extern sqlite3 *g_conns[ANATOMIST_MAX_CONNS];
@@ -97,6 +122,7 @@ void anatomist_log_event(uint8_t file_kind, const char *op, uint32_t offset,
                          uint32_t length, uint32_t detail, int rc);
 int  anatomist_alloc_handle(void);
 void anatomist_free_handle(int handle_id);
+void anatomist_clear_conn_snapshot_if_unpinned(uint8_t conn_slot);
 
 /* VFS registration (csrc/anatomist_vfs.c) */
 int anatomist_register_vfs(void);
@@ -104,6 +130,7 @@ int anatomist_register_vfs(void);
 /* Runtime C API called by Rust FFI (csrc/anatomist_runtime.c) */
 int      anatomist_c_init(uint32_t page_size);
 int      anatomist_c_exec_sql(uint8_t conn_slot, const char *sql, size_t sql_len);
+int      anatomist_c_close_conn(uint8_t conn_slot);
 int      anatomist_c_checkpoint(uint8_t mode, int *out_log, int *out_ckpt);
 int      anatomist_c_corrupt_byte(uint8_t file_kind, uint32_t offset, uint8_t val);
 int      anatomist_c_truncate_wal(uint32_t new_len);
@@ -113,11 +140,17 @@ uint32_t anatomist_c_arena_len(uint8_t file_kind);
 int      anatomist_c_arena_read(uint8_t file_kind, uint32_t offset, uint8_t *dst, uint32_t len);
 uint32_t anatomist_c_event_count(void);
 const AnatomistVfsEvent *anatomist_c_event_at(uint32_t idx);
-void     anatomist_c_shm_locks(uint16_t out_shared[SQLITE_SHM_NLOCK],
-                               int8_t out_excl[SQLITE_SHM_NLOCK]);
+int      anatomist_c_shm_locks(uint32_t *out_shared, int8_t *out_excl, uint32_t cap);
+int      anatomist_c_handle_owners(int8_t *out_owners, uint32_t cap);
+int      anatomist_c_shm_live_marks(uint32_t *out_mx_frame, uint32_t *out_n_backfill,
+                                    uint32_t *out_read_marks, uint32_t mark_cap);
 const char *anatomist_c_last_query_json(size_t *out_len);
 const char *anatomist_c_last_error(size_t *out_len);
 int         anatomist_c_conn_in_tx(uint8_t conn_slot);
+int         anatomist_c_conn_is_open(uint8_t conn_slot);
+uint32_t    anatomist_c_conn_shm_busy_probes(uint8_t conn_slot);
+int         anatomist_c_conn_snapshot_frame(uint8_t conn_slot, uint32_t *out_frame);
+int32_t     anatomist_c_last_extended_rc(void);
 int64_t     anatomist_c_memory_used(void);
 
 #endif /* ANATOMIST_VFS_H */

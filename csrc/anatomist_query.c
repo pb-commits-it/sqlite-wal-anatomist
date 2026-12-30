@@ -163,13 +163,18 @@ static int progress_cb(void *ctx) {
 
 int anatomist_c_exec_sql(uint8_t conn_slot, const char *sql, size_t sql_len) {
   if (conn_slot >= ANATOMIST_MAX_CONNS || !sql || sql_len == 0 || sql_len > ANATOMIST_SQL_MAX_LEN) {
+    g_arena.last_extended_rc = SQLITE_MISUSE;
     anatomist_set_error("invalid sql argument or connection slot");
     return SQLITE_MISUSE;
   }
   int rc = anatomist_open_conn(conn_slot);
-  if (rc != SQLITE_OK) return rc;
+  if (rc != SQLITE_OK) {
+    g_arena.last_extended_rc = rc;
+    return rc;
+  }
   sqlite3 *db = g_conns[conn_slot];
   g_arena.active_conn_slot = conn_slot;
+  g_arena.last_extended_rc = SQLITE_OK;
   g_progress_steps = 0;
   sqlite3_progress_handler(db, 1000, progress_cb, NULL);
   anatomist_set_error(NULL);
@@ -188,7 +193,12 @@ int anatomist_c_exec_sql(uint8_t conn_slot, const char *sql, size_t sql_len) {
     sqlite3_stmt *stmt = NULL;
     const char *next = NULL;
     rc = sqlite3_prepare_v2(db, tail, -1, &stmt, &next);
-    if (rc != SQLITE_OK) { anatomist_set_error(sqlite3_errmsg(db)); free(copy); return rc; }
+    if (rc != SQLITE_OK) {
+      g_arena.last_extended_rc = sqlite3_extended_errcode(db);
+      anatomist_set_error(sqlite3_errmsg(db));
+      free(copy);
+      return rc;
+    }
     if (!stmt) {
       if (!next || next == tail) break;
       tail = next;
@@ -246,9 +256,23 @@ int anatomist_c_exec_sql(uint8_t conn_slot, const char *sql, size_t sql_len) {
       row_idx++;
     }
     if (ncols > 0) qfinish(g_query_truncated);
+    int step_ext = SQLITE_OK;
+    if (rc != SQLITE_DONE) {
+      step_ext = sqlite3_extended_errcode(db);
+      anatomist_set_error(sqlite3_errmsg(db));
+    }
     int fin_rc = sqlite3_finalize(stmt);
-    if (rc != SQLITE_DONE) { anatomist_set_error(sqlite3_errmsg(db)); free(copy); return rc; }
-    if (fin_rc != SQLITE_OK) { anatomist_set_error(sqlite3_errmsg(db)); free(copy); return fin_rc; }
+    if (rc != SQLITE_DONE) {
+      g_arena.last_extended_rc = step_ext;
+      free(copy);
+      return rc;
+    }
+    if (fin_rc != SQLITE_OK) {
+      g_arena.last_extended_rc = sqlite3_extended_errcode(db);
+      anatomist_set_error(sqlite3_errmsg(db));
+      free(copy);
+      return fin_rc;
+    }
     tail = (next && next > tail) ? next : (tail + strlen(tail));
   }
   free(copy);
